@@ -3,106 +3,533 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#181c22">
-  <title>NYC Taxi Analytics</title>
+  <meta name="theme-color" content="#0f172a">
+  <title>NYC Taxi Analytics Platform</title>
   <link rel="stylesheet" href="/styles.css">
+  <script defer src="/charts.js"></script>
   <script defer src="/app.js"></script>
 </head>
-<body>
-  <aside class="sidebar">
-    <a class="brand" href="#analytics"><span class="brand-icon" aria-hidden="true"></span><span>NYC Taxi<small>Analytics platform</small></span></a>
-    <nav aria-label="Workspace">
-      <a href="#analytics" id="nav-analytics">Analytics</a>
-      <a href="#pipeline" id="nav-pipeline">Pipeline explorer</a>
-      <a href="#gold" id="nav-gold">Gold warehouse</a>
-    </nav>
-    <div class="sidebar-foot">Yellow Taxi · New York City</div>
-  </aside>
-
-  <main>
-    <header class="top">
-      <div><p class="eyebrow" id="section-label">NYC TLC / Yellow Taxi</p><h1 id="heading">Taxi demand & revenue</h1></div>
-      <label class="month-control">Data month<select id="month" disabled><option>Loading…</option></select></label>
-    </header>
-    <p id="error" class="notification error" role="alert" hidden></p>
-    <p id="empty" class="notification" hidden>Load a month with the pipeline, then refresh this page.</p>
-    <p id="synthetic" class="notification" hidden>Synthetic demo data. Figures are for demonstration.</p>
-    <p id="loading" class="muted" role="status" hidden>Loading data…</p>
-
-    <section id="analytics" hidden>
-      <div class="filters">
-        <label>Borough<select id="borough"><option value="">All boroughs</option></select></label>
-        <label>Location role<select id="location-role"><option value="pickup">Pickup</option><option value="dropoff">Drop-off</option></select></label>
-        <label>Zone<select id="zone"><option value="">All zones</option></select></label>
-        <label>From date<input id="date-from" type="date"></label>
-        <label>To date<input id="date-to" type="date"></label>
-        <label>Weather<select id="weather"><option value="all">All weather</option><option value="dry">Dry</option><option value="wet">Rain / snow</option></select></label>
-        <label>Pickup hour<select id="hour"><option value="">All hours</option></select></label>
-        <button id="reset" class="quiet" type="button">Reset filters</button>
-      </div>
-      <div class="kpis" id="kpis"></div>
-      <article class="panel">
-        <div class="panel-head">
-          <div><h2 id="chart-title">Daily pickup demand</h2><p class="muted">Pickup time · America/New_York</p></div>
-          <div class="chart-controls">
-            <label>Metric<select id="metric"><option value="trips">Trips</option><option value="revenue">Revenue</option></select></label>
-            <label>Group by<select id="interval"><option value="day">Day</option><option value="hour">Hour of day</option><option value="weekday">Weekday vs weekend</option></select></label>
+<body data-auth="checking">
+  <!-- Login View -->
+  <section id="login-view" class="login-shell" hidden>
+    <div class="login-container">
+      <div class="login-hero">
+        <div class="login-brand">
+          <span class="brand-icon" aria-hidden="true"></span>
+          <div>
+            <strong>NYC Taxi Analytics</strong>
+            <small>Medallion Data Platform · PostgreSQL Warehouse</small>
           </div>
         </div>
-        <div class="chart-scroll"><div id="chart" class="chart"></div></div>
-        <p id="chart-detail" class="chart-detail" aria-live="polite"></p>
-      </article>
-      <div class="grid split">
+        <h1>Role-based workspace access</h1>
+        <p class="muted">Sign in to open your dedicated analytics or data engineering workspace. Each role unlocks tailored dashboards, charts, and API permissions.</p>
+
+        <div class="role-cards-heading">Select a role workspace</div>
+        <div id="role-quick-cards" class="role-cards"></div>
+      </div>
+
+      <div class="login-card">
+        <h2>Sign in</h2>
+        <p class="muted">Use your workspace credentials or click a role card on the left for instant access.</p>
+        <p id="login-error" class="notification error" role="alert" hidden></p>
+        <form id="login-form" class="login-form">
+          <label>
+            Username
+            <input id="login-username" type="text" autocomplete="username" placeholder="e.g. transport, business, de" required>
+          </label>
+          <label>
+            Password
+            <input id="login-password" type="password" autocomplete="current-password" placeholder="Enter password" required>
+          </label>
+          <button id="login-submit" type="submit" class="primary-btn">Sign in to workspace</button>
+        </form>
+        <div class="login-footnote">
+          <span>RBAC enforced on both SPA routes and backend JSON endpoints (`401` / `403`).</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Authenticated Application Shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <aside class="sidebar">
+      <a class="brand" id="brand-home" href="/">
+        <span class="brand-icon" aria-hidden="true"></span>
+        <span>NYC Taxi<small>Analytics platform</small></span>
+      </a>
+
+      <div class="user-card" id="user-card">
+        <div class="user-card-top">
+          <span class="role-pill" id="user-role-badge">Role</span>
+          <span class="user-username" id="user-username">@user</span>
+        </div>
+        <strong id="user-display-name">Workspace User</strong>
+      </div>
+
+      <nav id="role-nav" aria-label="Workspace navigation"></nav>
+
+      <div class="sidebar-bottom">
+        <button id="logout-btn" type="button" class="logout-btn">Sign out / Switch role</button>
+        <div class="sidebar-foot">Yellow Taxi · New York City</div>
+      </div>
+    </aside>
+
+    <main>
+      <header class="top">
+        <div>
+          <p class="eyebrow" id="section-label">NYC TLC / Yellow Taxi</p>
+          <h1 id="heading">Workspace</h1>
+        </div>
+        <div class="top-controls">
+          <label class="month-control">
+            Data month
+            <select id="month" disabled><option>Loading…</option></select>
+          </label>
+        </div>
+      </header>
+
+      <p id="error" class="notification error" role="alert" hidden></p>
+      <p id="empty" class="notification" hidden>Load a month with the pipeline, then refresh this page.</p>
+      <p id="synthetic" class="notification" hidden>Synthetic demo data. Figures are for demonstration.</p>
+      <p id="loading" class="muted" role="status" hidden>Loading workspace data…</p>
+
+      <!-- Shared Analytics Filter Bar (Transportation & Business roles) -->
+      <section id="analytics-filters" class="filters-panel" hidden>
+        <div class="filters">
+          <label>Borough<select id="borough"><option value="">All boroughs</option></select></label>
+          <label>Location role<select id="location-role"><option value="pickup">Pickup</option><option value="dropoff">Drop-off</option></select></label>
+          <label>Zone<select id="zone"><option value="">All zones</option></select></label>
+          <label>From date<input id="date-from" type="date"></label>
+          <label>To date<input id="date-to" type="date"></label>
+          <label>Weather<select id="weather"><option value="all">All weather</option><option value="dry">Dry</option><option value="wet">Rain / snow</option></select></label>
+          <label>Pickup hour<select id="hour"><option value="">All hours</option></select></label>
+          <button id="reset-filters" class="quiet" type="button">Reset filters</button>
+        </div>
+        <div id="active-filter-chips" class="filter-chips" aria-live="polite"></div>
+      </section>
+
+      <!-- ==================== TRANSPORTATION ANALYST VIEWS ==================== -->
+      <section id="view-transport-overview" class="route-view" hidden>
+        <div class="kpis" id="tr-overview-kpis"></div>
+
         <article class="panel">
-          <div class="panel-head"><div><h2 id="zone-heading">Pickup zones</h2><p class="muted" id="zone-sub">Select a zone or borough to filter the dashboard.</p></div>
+          <div class="panel-head">
+            <div>
+              <h2 id="tr-temporal-title">Daily pickup trip demand</h2>
+              <p class="muted">Trip volume &amp; average speed across the selected window (America/New_York).</p>
+            </div>
             <div class="chart-controls">
-              <label>Level<select id="location-level"><option value="zone">Zone</option><option value="borough">Borough</option></select></label>
-              <label>Rank by<select id="ranking"><option value="trips">Trips</option><option value="revenue">Revenue</option></select></label>
+              <label>Group by
+                <select id="tr-interval">
+                  <option value="day">Day of month</option>
+                  <option value="hour">Hour of day</option>
+                  <option value="dow">Day of week</option>
+                  <option value="weekday">Weekday vs weekend</option>
+                </select>
+              </label>
             </div>
           </div>
-          <div id="zones" class="table-scroll"></div>
+          <div id="tr-temporal-chart"></div>
         </article>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>24 × 7 Mobility Demand Heatmap</h2>
+                <p class="muted">Day of week vs local pickup hour intensity.</p>
+              </div>
+              <div class="chart-controls">
+                <label>Signal
+                  <select id="tr-heatmap-metric">
+                    <option value="trips">Trip volume</option>
+                    <option value="speed">Avg speed (mph)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div id="tr-heatmap-chart"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Rush-Hour &amp; Weekend Split</h2>
+                <p class="muted">Demand distribution across commuter windows and calendar split.</p>
+              </div>
+            </div>
+            <div class="sub-viz-stack">
+              <div>
+                <h3 class="sub-heading">Daypart windows</h3>
+                <div id="tr-daypart-chart"></div>
+              </div>
+              <div>
+                <h3 class="sub-heading">Weekday vs Weekend share</h3>
+                <div id="tr-weekend-donut"></div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-transport-spatial" class="route-view" hidden>
+        <div class="grid split">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 id="tr-zone-title">Top pickup zones by trips</h2>
+                <p class="muted">Click any bar to cross-filter the dashboard by that zone or borough.</p>
+              </div>
+              <div class="chart-controls">
+                <label>Level
+                  <select id="tr-spatial-level">
+                    <option value="zone">Zone (Top 12)</option>
+                    <option value="borough">Borough</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div id="tr-spatial-bar-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Borough Demand Share</h2>
+            <p class="muted">Proportion of trips across NYC boroughs under active filters.</p>
+            <div id="tr-borough-donut"></div>
+          </article>
+        </div>
+
+        <div class="grid split">
+          <article class="panel">
+            <h2>Top Origin–Destination Zone Corridors</h2>
+            <p class="muted">Highest-volume Pickup → Drop-off zone pairs with average travel speed.</p>
+            <div id="tr-corridors-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Borough Mobility Efficiency</h2>
+            <p class="muted">Average speed (mph) vs average duration (minutes) by borough.</p>
+            <div id="tr-borough-speed-chart"></div>
+          </article>
+        </div>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Intra-Borough vs Inter-Borough Trips</h2>
+            <p class="muted">Top borough-to-borough trip flows.</p>
+            <div id="tr-borough-flow-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Passenger Occupancy Distribution</h2>
+            <p class="muted">Trip volume by passenger count group.</p>
+            <div id="tr-passenger-chart"></div>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-transport-weather" class="route-view" hidden>
+        <div class="kpis" id="tr-weather-kpis"></div>
+
+        <div class="grid split">
+          <article class="panel">
+            <h2>Dry vs Rain / Snow Performance</h2>
+            <p class="muted">Trips per hour, average duration, and travel speed comparing dry and wet hours.</p>
+            <div id="tr-weather-grouped-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Observed Hours by Weather Condition</h2>
+            <p class="muted">Share of local hours with dry vs precipitation conditions.</p>
+            <div id="tr-weather-hours-donut"></div>
+          </article>
+        </div>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Demand by Temperature Band (5 °C)</h2>
+            <p class="muted">Trips per local hour across temperature bands, including zero-trip hours.</p>
+            <div id="tr-temp-band-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Daily Demand vs Precipitation</h2>
+            <p class="muted">Daily trip bars overlaid with Manhattan daily precipitation trend.</p>
+            <div id="tr-daily-precip-chart"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ==================== BUSINESS ANALYST VIEWS ==================== -->
+      <section id="view-business-overview" class="route-view" hidden>
+        <div class="kpis" id="biz-overview-kpis"></div>
+
         <article class="panel">
-          <h2>Demand by weather</h2>
-          <p class="muted">Trips per local hour by precipitation and temperature band, including zero-trip hours.</p>
-          <div id="weather-precip" class="weather-precip"></div>
-          <div id="weather-comparison" class="table-scroll"></div>
-          <p class="muted chart-detail">Weather observations represent a Manhattan reference point.</p>
+          <div class="panel-head">
+            <div>
+              <h2 id="biz-temporal-title">Daily total revenue</h2>
+              <p class="muted">Total charges (`total_amount`) across the selected period.</p>
+            </div>
+            <div class="chart-controls">
+              <label>Group by
+                <select id="biz-interval">
+                  <option value="day">Day of month</option>
+                  <option value="hour">Hour of day</option>
+                  <option value="dow">Day of week</option>
+                  <option value="weekday">Weekday vs weekend</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div id="biz-temporal-chart"></div>
         </article>
-      </div>
-      <article class="panel">
-        <div class="panel-head"><div><h2>Fare by trip distance</h2><p class="muted">Average base fare, total charges, and unit fare per mile across distance bands.</p></div>
-          <button id="distance-load" class="quiet" type="button">Recalculate</button>
-        </div>
-        <div id="distance" class="table-scroll" aria-live="polite"></div>
-      </article>
-    </section>
 
-    <section id="pipeline" hidden>
-      <div class="panel pipeline-intro">
-        <div><h2>Monthly processing run</h2><p id="run-summary" class="muted"></p></div>
-        <label>Run history<select id="run"></select></label>
-      </div>
-      <div class="stages" id="stages" aria-label="Pipeline stages">
-        <button type="button" data-stage="bronze"><span class="bronze-mark"></span><b>Bronze</b><small>Source files</small><strong id="bronze-count">—</strong></button>
-        <button type="button" data-stage="silver"><span class="silver-mark"></span><b>Silver</b><small>Validated in memory</small><strong id="silver-count">—</strong></button>
-        <button type="button" data-stage="gold"><span class="gold-mark"></span><b>Gold</b><small>Warehouse rows</small><strong id="gold-count">—</strong></button>
-        <button type="button" data-stage="quarantine"><span class="quarantine-mark"></span><b>Quarantine</b><small>Rejected records</small><strong id="rejected-count">—</strong></button>
-      </div>
-      <article class="panel" id="stage-content" aria-live="polite"></article>
-    </section>
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Daily Revenue Composition</h2>
+            <p class="muted">Stacked breakdown of base fare vs tips, taxes &amp; surcharges per day.</p>
+            <div id="biz-composition-chart"></div>
+          </article>
 
-    <section id="gold" hidden>
-      <article class="panel">
-        <div class="panel-head">
-          <div><h2>Star schema browser</h2><p class="muted" id="dataset-description"></p></div>
-          <label>Gold table<select id="dataset"></select></label>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>24 × 7 Revenue Yield Heatmap</h2>
+                <p class="muted">Day of week vs hour revenue concentration.</p>
+              </div>
+              <div class="chart-controls">
+                <label>Metric
+                  <select id="biz-heatmap-metric">
+                    <option value="revenue">Total revenue ($)</option>
+                    <option value="avg_rev">Avg revenue / trip</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div id="biz-heatmap-chart"></div>
+          </article>
         </div>
-        <div id="gold-data" class="table-scroll" aria-live="polite"></div>
-        <div id="gold-pagination" class="page-controls"></div>
-      </article>
-    </section>
-    <footer>NYC TLC trip records · Taxi Zone Lookup · Open-Meteo hourly weather</footer>
-  </main>
+      </section>
+
+      <section id="view-business-zones" class="route-view" hidden>
+        <div class="grid split">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 id="biz-zone-title">Top pickup zones by revenue</h2>
+                <p class="muted">Click any bar to filter the workspace by that zone or borough.</p>
+              </div>
+              <div class="chart-controls">
+                <label>Level
+                  <select id="biz-spatial-level">
+                    <option value="zone">Zone (Top 12)</option>
+                    <option value="borough">Borough</option>
+                  </select>
+                </label>
+                <label>Rank by
+                  <select id="biz-rank-metric">
+                    <option value="revenue">Total revenue</option>
+                    <option value="average_fare">Avg base fare</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div id="biz-zone-bar-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Borough Revenue Share</h2>
+            <p class="muted">Contribution of each borough to total charges.</p>
+            <div id="biz-borough-donut"></div>
+          </article>
+        </div>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Pickup vs Drop-off Borough Revenue</h2>
+            <p class="muted">Side-by-side comparison of origin vs destination revenue per borough.</p>
+            <div id="biz-pu-do-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Zone Yield Efficiency (Top 8)</h2>
+            <p class="muted">Average base fare vs average total charge across top-earning zones.</p>
+            <div id="biz-yield-chart"></div>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-business-pricing" class="route-view" hidden>
+        <div class="kpis" id="biz-pricing-kpis"></div>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Fare vs Total Charge by Distance Band</h2>
+                <p class="muted">Average base fare and total amount across 6 distance tiers.</p>
+              </div>
+              <button id="biz-distance-refresh" class="quiet" type="button">Recalculate</button>
+            </div>
+            <div id="biz-distance-fare-chart" aria-live="polite"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Trip Volume &amp; Unit Fare / Mile</h2>
+            <p class="muted">Trip count per distance band with fare-per-mile efficiency.</p>
+            <div id="biz-distance-volume-chart"></div>
+          </article>
+        </div>
+
+        <div class="grid three-col">
+          <article class="panel">
+            <h2>Payment Type Mix</h2>
+            <p class="muted">Revenue share by TLC payment instrument.</p>
+            <div id="biz-payment-donut"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Tip &amp; Total by Payment Type</h2>
+            <p class="muted">Average base fare and tip per payment method.</p>
+            <div id="biz-payment-bar"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Tip Percentage Brackets</h2>
+            <p class="muted">Distribution of trips by tip-to-base-fare ratio.</p>
+            <div id="biz-tip-brackets-chart"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ==================== DATA ENGINEER VIEWS ==================== -->
+      <section id="view-de-pipeline" class="route-view" hidden>
+        <div class="panel pipeline-intro">
+          <div>
+            <h2>Monthly Medallion Run</h2>
+            <p id="de-run-summary" class="muted"></p>
+          </div>
+          <label>Run history
+            <select id="de-run-select"></select>
+          </label>
+        </div>
+
+        <div class="kpis" id="de-pipeline-kpis"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Medallion Pipeline Funnel</h2>
+              <p class="muted">Select any stage card to inspect its throughput charts and sample records.</p>
+            </div>
+          </div>
+          <div id="de-funnel-chart"></div>
+        </article>
+
+        <div class="grid split">
+          <article class="panel" id="de-stage-panel" aria-live="polite"></article>
+
+          <article class="panel">
+            <h2>Run History Throughput</h2>
+            <p class="muted">Loaded Gold rows vs quarantined rows across recent runs for this month.</p>
+            <div id="de-run-history-chart"></div>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-de-quality" class="route-view" hidden>
+        <div class="kpis" id="de-quality-kpis"></div>
+
+        <div class="grid split">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Quarantine Rejection Reasons</h2>
+                <p class="muted">Click any rejection reason bar to filter the raw rejected records below.</p>
+              </div>
+              <button id="de-clear-reason" class="quiet" type="button">All reasons</button>
+            </div>
+            <div id="de-reasons-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Validation Outcome Share</h2>
+            <p class="muted">Accepted Gold trips vs rejected Quarantine records in the selected run.</p>
+            <div id="de-quality-donut"></div>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Quarantined Raw Records</h2>
+              <p id="de-rejected-subtitle" class="muted">One primary rejection reason per source row. Expand any item to inspect raw JSON.</p>
+            </div>
+            <label>Filter reason
+              <select id="de-reason-select"></select>
+            </label>
+          </div>
+          <div id="de-rejected-list"></div>
+          <div id="de-rejected-pagination"></div>
+        </article>
+      </section>
+
+      <section id="view-de-warehouse" class="route-view" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Interactive Gold Star Schema</h2>
+              <p class="muted">Click any dimension, fact table, or mart node to highlight foreign-key relationships and load its live PostgreSQL table below.</p>
+            </div>
+            <div id="star-selected-badge" class="star-selected-pill">Selected: fact_trip</div>
+          </div>
+
+          <div class="star-schema-wrapper">
+            <div id="star-schema-canvas" class="star-schema-canvas" role="region" aria-label="Gold Star Schema Diagram">
+              <svg id="star-schema-svg" class="star-schema-svg" viewBox="0 0 1060 520" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+              <div id="star-schema-nodes" class="star-schema-nodes"></div>
+            </div>
+          </div>
+        </article>
+
+        <div class="grid split-equal">
+          <article class="panel" id="star-metadata-panel">
+            <div class="panel-head">
+              <div>
+                <h2 id="star-meta-title">gold.fact_trip</h2>
+                <p id="star-meta-desc" class="muted"></p>
+              </div>
+              <span id="star-meta-kind" class="schema-kind-badge">FACT TABLE</span>
+            </div>
+            <div id="star-meta-details" class="star-meta-details"></div>
+            <h3 class="sub-heading">Columns &amp; Keys</h3>
+            <div id="star-meta-columns" class="column-pills"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Gold Table Row Volumes</h2>
+            <p class="muted">Click any bar to switch the active Star Schema table.</p>
+            <div id="de-gold-sizes-chart"></div>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 id="gold-browser-title">Table Preview: gold.fact_trip</h2>
+              <p id="gold-browser-desc" class="muted"></p>
+            </div>
+            <label>Quick switch
+              <select id="dataset"></select>
+            </label>
+          </div>
+          <div id="gold-data" class="table-scroll" aria-live="polite"></div>
+          <div id="gold-pagination"></div>
+        </article>
+      </section>
+
+      <footer>NYC TLC trip records · Taxi Zone Lookup · Open-Meteo hourly weather · Role-based analytics &amp; Gold warehouse</footer>
+    </main>
+  </div>
 </body>
 </html>

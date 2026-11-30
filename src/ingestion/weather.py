@@ -1,7 +1,6 @@
 import argparse
 import calendar
 import datetime
-import hashlib
 import os
 import sys
 from pathlib import Path
@@ -104,9 +103,9 @@ def ingest_weather_month(month: str, force: bool = False) -> Path:
     os.replace(tmp_json, json_path)
     os.replace(tmp_parquet, parquet_path)
 
-    sha256_hex = hashlib.sha256(parquet_path.read_bytes()).hexdigest()
-    record_audit_log("bronze_weather", parquet_path, sha256_hex, num_rows)
-    print(f"[OK] Saved {parquet_path} ({num_rows} hourly rows, SHA-256: {sha256_hex[:12]}...)")
+    record_audit_log("bronze_weather", parquet_path, num_rows)
+    size_kib = parquet_path.stat().st_size / 1024
+    print(f"[OK] Saved {parquet_path} ({num_rows} hourly rows, {size_kib:.1f} KiB)")
     return parquet_path
 
 

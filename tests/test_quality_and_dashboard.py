@@ -2,7 +2,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from src.dashboard import analytics, summarize_weather_groups
+from src.dashboard import (
+    _strip_bronze_sha,
+    analytics,
+    business_economics,
+    pipeline,
+    summarize_weather_groups,
+    transport_corridors,
+)
 from src.pipeline import trip_digest
 from src.processing.silver import REQUIRED
 from src.quality import check_taxi_schema
@@ -61,6 +68,38 @@ class QualityAndDashboardTests(unittest.TestCase):
             analytics(conn, start, end, lambda k, d: 'storm' if k == 'weather' else d)
         with self.assertRaisesRegex(ValueError, 'hour filter'):
             analytics(conn, start, end, lambda k, d: '25' if k == 'hour' else d)
+
+        with self.assertRaisesRegex(ValueError, 'location role'):
+            transport_corridors(conn, start, end, lambda k, d: 'bad' if k == 'location_role' else d)
+        with self.assertRaisesRegex(ValueError, 'weather filter'):
+            business_economics(conn, start, end, lambda k, d: 'hail' if k == 'weather' else d)
+
+    def test_pipeline_strips_legacy_bronze_sha(self):
+        stripped = _strip_bronze_sha([
+            {'file': 'yellow_tripdata_2025-01.parquet', 'rows': 100, 'bytes': 2048, 'sha256': 'abc123'},
+        ])
+        self.assertEqual(stripped, [{'file': 'yellow_tripdata_2025-01.parquet', 'rows': 100, 'bytes': 2048}])
+
+        from datetime import date
+        conn = MagicMock()
+        runs = [{'run_id': 7, 'status': 'success', 'source_kind': 'synthetic', 'started_at': None,
+                 'finished_at': None, 'rows_read': 10, 'rows_loaded': 10, 'rows_rejected': 0}]
+        run_row = {
+            'run_id': 7,
+            'status': 'success',
+            'source_kind': 'synthetic',
+            'started_at': None,
+            'finished_at': None,
+            'rows_read': 10,
+            'rows_loaded': 10,
+            'rows_rejected': 0,
+            'bronze_files': [{'file': 'a.parquet', 'rows': 10, 'bytes': 512, 'sha256': 'deadbeef'}],
+            'preview': [],
+        }
+        conn.execute.return_value.fetchall.side_effect = [runs, [], []]
+        conn.execute.return_value.fetchone.return_value = run_row
+        res = pipeline(conn, date(2025, 1, 1), 0, None, 1)
+        self.assertNotIn('sha256', res['run']['bronze_files'][0])
 
 
 if __name__ == '__main__':

@@ -49,14 +49,16 @@ Mở [Airflow thật](http://localhost:8080) hoặc [Airflow fixture](http://loc
 
 Lịch thật mặc định là ngày 15 mỗi tháng lúc 06:00 New York. `TAXI_MONTH_LAG=3` chọn tháng trước mốc chạy ba tháng để có dư thời gian công bố dữ liệu. Đây là giả định vận hành có thể chỉnh. Dùng trigger tháng cụ thể nếu cần bù tháng hoặc nguồn chưa công bố. Fixture dùng trigger tay. Đặt mật khẩu `AIRFLOW_DB_PASSWORD` bằng ký tự an toàn cho URL như chữ, số hoặc dấu gạch dưới vì Compose đưa giá trị vào chuỗi kết nối.
 
-## 4. Flow trình bày
+## 4. Flow trình bày (theo 3 vai trò RBAC)
 
-1. **Pipeline explorer → Bronze.** Chọn tháng và run, mở tên file, số dòng, checksum và một mẫu raw.
-2. **Silver.** Mở cùng source row trước và sau xử lý. Chỉ ra `trip_id`, `duration_minutes`, zone pickup/drop-off, calendar date và thời tiết khớp giờ.
-3. **Quarantine.** Lọc `duplicate_trip_id` để chỉ ra vì sao loại chuyến trùng. Mở lại `unknown_zone` hoặc `invalid_trip_distance` để show dữ liệu lỗi.
-4. **Gold → Gold warehouse.** Đọc phép đối soát số dòng. Mở `fact_trip`, đổi sang `dim_date` rồi `dim_weather`, cuối cùng mở ba marts. Hai role pickup và drop-off dùng chung `dim_zone`.
-5. **Analytics.** Chọn Pickup hoặc Drop-off, lọc borough/zone và khoảng ngày. Chuyển Trips sang Revenue rồi chọn Day, Hour of day hoặc Weekday vs weekend. Xem bảng Trips/hour theo dải nhiệt độ và mưa, đổi filter thời tiết, kiểm tra KPI thời lượng và chạy Calculate trong **Fare by trip distance**.
-6. **dbt.** Chạy `dbt build` như README. Có thể chạy lệnh benchmark trong VALIDATION để xem khác biệt giữa quét fact và đọc mart.
+1. **Đăng nhập (`/login`).** Đăng nhập lần lượt hoặc chuyển đổi giữa 3 vai trò: **Data Engineer (`de`)**, **Transportation Analyst (`transport`)**, **Business Analyst (`business`)**.
+2. **Data Engineer (`/de/pipeline`, `/de/quality`, `/de/warehouse`).**
+   - Trong **Medallion Pipeline**: xem phễu 4 tầng, biểu đồ kích thước & số dòng Bronze (không lưu SHA), mẫu Silver trước/sau xử lý và biểu đồ đối soát Gold marts.
+   - Trong **Quarantine & Quality**: xem donut đạt/lỗi, nhấn vào thanh lý do (`duplicate_trip_id`, `unknown_zone`, `invalid_trip_distance`) để lọc raw JSON.
+   - Trong **Gold Star Schema**: nhấn trực tiếp vào các node trên sơ đồ Star Schema (`fact_trip`, `dim_date`, `dim_zone` role-playing 2 cạnh, `dim_weather`, 3 marts) để xem metadata PK/FK và bảng PostgreSQL tương ứng bên dưới.
+3. **Transportation Analyst (`/transport/overview`, `/transport/spatial`, `/transport/weather`).** Toàn bộ số liệu hiển thị bằng biểu đồ: demand theo ngày/giờ/thứ, heatmap 24×7, hành lang OD (`pickup_zone → dropoff_zone`), phân bố hành khách, và ảnh hưởng mưa/nhiệt độ.
+4. **Business Analyst (`/business/overview`, `/business/zones`, `/business/pricing`).** Xem cơ cấu doanh thu base fare vs tips/surcharges, heatmap yield 24×7, so sánh doanh thu Pickup vs Drop-off theo borough, giá cước theo dải khoảng cách, cơ cấu payment type và tỷ lệ tip.
+5. **dbt.** Chạy `dbt build` như README. Có thể chạy lệnh benchmark trong VALIDATION để xem khác biệt giữa quét fact và đọc mart.
 
 ## 5. Dùng Bronze từ bản cũ
 
@@ -112,3 +114,5 @@ docker compose run --rm runner python -m src.verify --month 2025-01
 ```
 
 Lặp lại hai lệnh cuối với các tháng còn lại. Tải lại dashboard bằng Cmd + Shift + R.
+docker compose run --rm runner python -m src.pipeline --month 2025-04
+docker compose run --rm runner python -m src.verify --month 2025-04

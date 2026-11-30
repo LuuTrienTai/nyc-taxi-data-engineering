@@ -29,11 +29,6 @@ IDENTITY_EXTRAS = (
 )
 
 
-def sha256(path):
-    with path.open('rb') as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
-
-
 def json_scalar(value):
     if isinstance(value, np.generic):
         value = value.item()
@@ -197,7 +192,8 @@ def _print_pipeline_summary(result):
     marts = result['marts']
     reasons = result['rejection_reasons']
     files_txt = ', '.join(
-        f"{f['file']}({f['sha256']}...)" for f in result.get('bronze_files', [])
+        f"{f['file']}({f['rows']:,} rows)" if f.get('rows') is not None else f['file']
+        for f in result.get('bronze_files', [])
     )
 
     print(
@@ -248,11 +244,11 @@ def load_month(conn, run_id, month, batch_size, fail_after_batch, source_kind='t
     if weather_raw.exists():
         files.append((weather_raw, 'Open-Meteo · JSON', None))
     manifest = [
-        dict(file=path.name, source=source, rows=rows, bytes=path.stat().st_size, sha256=sha256(path))
+        dict(file=path.name, source=source, rows=rows, bytes=path.stat().st_size)
         for path, source, rows in files
     ]
     bronze_files_summary = [
-        {'file': item['file'], 'rows': item['rows'], 'sha256': item['sha256'][:12]}
+        {'file': item['file'], 'rows': item['rows'], 'bytes': item['bytes']}
         for item in manifest
     ]
     dims_summary = {

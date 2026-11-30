@@ -41,7 +41,7 @@ Weather là dữ liệu giờ theo một điểm ở Manhattan. Dải nhiệt đ
 | `gold.agg_daily_trips` | Tháng + ngày pickup | Số chuyến, tổng phí, khoảng cách và thời lượng trung bình. |
 | `gold.agg_zone_revenue` | Tháng + pickup zone | Số chuyến, tổng phí và base fare trung bình. |
 | `quarantine.rejected_trip` | `run_id` + `source_row` | Một lý do chính và payload JSON của dòng nguồn. Số dòng bắt đầu từ 1. |
-| `audit.pipeline_runs` | `run_id` | Trạng thái, thời điểm, số dòng, danh sách file Bronze kèm SHA-256 và tối đa 5 cặp mẫu. |
+| `audit.pipeline_runs` | `run_id` | Trạng thái, thời điểm, số dòng, danh sách file Bronze (tên, nguồn, số dòng, kích thước) và tối đa 5 cặp mẫu. |
 
 ## Giải thích dimension Zone
 
@@ -51,7 +51,7 @@ Trong sơ đồ use case, người dùng có thể chọn vai trò Pickup hoặc
 
 ## Luồng xử lý và cách đọc số liệu
 
-1. Ingest TLC Parquet, zone lookup CSV và Open-Meteo JSON. Parquet weather là bản chuyển định dạng để đọc, JSON là response gốc cho lần tải mới. Chế độ cache dùng file có sẵn, dấu vân tay trong audit cho biết chính xác run đã dùng file nào.
+1. Ingest TLC Parquet, zone lookup CSV và Open-Meteo JSON. Parquet weather là bản chuyển định dạng để đọc, JSON là response gốc cho lần tải mới. Chế độ cache dùng file có sẵn, audit ghi tên file, số dòng và kích thước cho từng run.
 2. Great Expectations kiểm các cột bắt buộc của taxi. Silver xử lý từng batch 50.000 dòng trong RAM. Nó kiểm ngày giờ và tháng pickup, mã zone, khoảng cách, thời lượng, tốc độ, fare và total. Thiếu schema, zone key trùng hoặc thiếu coverage weather là lỗi của cả nguồn. Dòng taxi sai quy tắc vào Quarantine.
 3. Trip ID là MD5 của pickup/drop-off timestamps, hai zone IDs, khoảng cách, base fare, total và tập thuộc tính nhận dạng tùy chọn như vendor, rate code, loại thanh toán và phụ phí. ID không phụ thuộc vào batch size hay thứ tự dòng. Đây là suy luận từ các cột có sẵn. Hai chuyến thực có bộ thuộc tính trùng hoàn toàn có thể bị gộp.
 4. PostgreSQL COPY các dòng sạch vào partition theo tháng. Các FK kiểm toàn vẹn liên kết và ngăn mất chuyến khi nối dimensions. Tổng count và `total_amount` phải khớp giữa fact và từng mart. Nếu lỗi kỹ thuật, transaction rollback và audit ghi lỗi. Nếu mọi dòng bị loại, Quarantine được giữ và Gold đã commit vẫn phục vụ.

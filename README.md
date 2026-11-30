@@ -2,10 +2,14 @@
 
 Pipeline batch theo tháng cho NYC Yellow Taxi, Taxi Zone Lookup và Open-Meteo. Chạy bằng Docker Compose trên Mac hoặc Windows. Website truy vấn PostgreSQL qua API đọc. Dashboard so sánh pickup/drop-off, lọc khoảng ngày, nhóm weekday/weekend và phân tích demand theo nhiệt độ, lượng mưa, fare, distance, duration.
 
-- **Bronze** lưu các file nguồn và dấu vân tay SHA-256.
-- **Silver** đọc Parquet theo batch, chuẩn hóa, kiểm tra, nối khóa zone/date/weather và tạo mã chuyến. Website hiển thị mẫu trước và sau xử lý.
+- **Bronze** lưu các file nguồn gốc (TLC Parquet, Taxi Zone Lookup CSV, Open-Meteo JSON/Parquet) và audit metadata kích thước/số dòng.
+- **Silver** đọc Parquet theo batch, chuẩn hóa, kiểm tra, nối khóa zone/date/weather và tạo mã chuyến MD5. Website hiển thị mẫu trước và sau xử lý.
 - **Quarantine** lưu bản ghi bị loại, số dòng nguồn và lý do.
-- **Gold** có `fact_trip` phân vùng theo tháng, `dim_date`, `dim_zone`, `dim_weather` và ba marts đúng tên trên slide.
+- **Gold** có `fact_trip` phân vùng theo tháng, `dim_date`, `dim_zone`, `dim_weather` và ba marts đúng tên trên slide, kèm trang **Gold Star Schema** tương tác.
+- **Phân quyền 3 vai trò (RBAC)** qua trang `/login`:
+  - **Transportation Analyst** (`transport` / `transport123`): `/transport/overview`, `/transport/spatial`, `/transport/weather`.
+  - **Business Analyst** (`business` / `business123`): `/business/overview`, `/business/zones`, `/business/pricing`.
+  - **Data Engineer (DE)** (`de` / `de123`): `/de/pipeline`, `/de/quality`, `/de/warehouse`.
 - **Airflow** chạy theo lịch tháng hoặc chạy bù một tháng được chọn. **dbt** cung cấp SQL mô hình mart và kiểm thử warehouse.
 
 ## Chạy dữ liệu thật

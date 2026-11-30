@@ -52,12 +52,19 @@ services:
       <<: *db-env
       POSTGRES_USER: taxi_web_reader
       POSTGRES_PASSWORD: ${WEB_READER_PASSWORD:?Set WEB_READER_PASSWORD in .env}
+      WEB_SESSION_SECRET: ${WEB_SESSION_SECRET:-nyc-taxi-session-secret-2026}
+      AUTH_TRANSPORT_USER: ${AUTH_TRANSPORT_USER:-transport}
+      AUTH_TRANSPORT_PASSWORD: ${AUTH_TRANSPORT_PASSWORD:-transport123}
+      AUTH_BUSINESS_USER: ${AUTH_BUSINESS_USER:-business}
+      AUTH_BUSINESS_PASSWORD: ${AUTH_BUSINESS_PASSWORD:-business123}
+      AUTH_DE_USER: ${AUTH_DE_USER:-de}
+      AUTH_DE_PASSWORD: ${AUTH_DE_PASSWORD:-de123}
     ports: ['127.0.0.1:${WEB_PORT:-8501}:8501']
     depends_on:
       setup:
         condition: service_completed_successfully
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/api/catalog', timeout=5).close()"]
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/api/health', timeout=5).close()"]
       interval: 10s
       timeout: 6s
       retries: 12

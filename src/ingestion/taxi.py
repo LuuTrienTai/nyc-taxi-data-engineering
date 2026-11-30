@@ -1,6 +1,5 @@
 import argparse
 import datetime
-import hashlib
 import json
 import os
 import re
@@ -27,7 +26,7 @@ def validate_month_arg(month_str: str) -> str:
     return month_str
 
 
-def record_audit_log(dataset: str, target_path: Path, sha256_hex: str, row_count: int) -> None:
+def record_audit_log(dataset: str, target_path: Path, row_count: int) -> None:
     AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -35,7 +34,6 @@ def record_audit_log(dataset: str, target_path: Path, sha256_hex: str, row_count
         "file_name": target_path.name,
         "file_path": str(target_path),
         "size_bytes": target_path.stat().st_size,
-        "sha256": sha256_hex,
         "row_count": row_count,
     }
     with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
@@ -48,13 +46,12 @@ def record_audit_log(dataset: str, target_path: Path, sha256_hex: str, row_count
     retry=retry_if_exception_type((httpx.HTTPError, IOError)),
     reraise=True,
 )
-def stream_download_atomic(url: str, dest_path: Path, validate=None) -> str:
+def stream_download_atomic(url: str, dest_path: Path, validate=None) -> Path:
     """
-    Streams file from URL to a temporary .tmp file, computes SHA-256,
-    and performs an atomic rename only after complete download.
+    Streams file from URL to a temporary .tmp file and performs an atomic rename
+    only after complete download and optional validation.
     """
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
-    sha256_hash = hashlib.sha256()
 
     try:
         with httpx.Client(timeout=120.0, follow_redirects=True) as client:
@@ -64,7 +61,6 @@ def stream_download_atomic(url: str, dest_path: Path, validate=None) -> str:
                     for chunk in response.iter_bytes(chunk_size=1024 * 1024):
                         if chunk:
                             f.write(chunk)
-                            sha256_hash.update(chunk)
 
         if not tmp_path.exists() or tmp_path.stat().st_size == 0:
             raise IOError(f"Downloaded file is empty: {tmp_path}")
@@ -72,7 +68,7 @@ def stream_download_atomic(url: str, dest_path: Path, validate=None) -> str:
         if validate is not None:
             validate(tmp_path)
         os.replace(tmp_path, dest_path)
-        return sha256_hash.hexdigest()
+        return dest_path
 
     except Exception:
         if tmp_path.exists():
@@ -87,11 +83,12 @@ def ingest_zones(force: bool = False) -> Path:
         return dest_path
 
     print(f"[INFO] Downloading Taxi Zone Lookup from {TLC_ZONE_LOOKUP_URL}...")
-    sha256_hex = stream_download_atomic(TLC_ZONE_LOOKUP_URL, dest_path)
+    stream_download_atomic(TLC_ZONE_LOOKUP_URL, dest_path)
     with open(dest_path, "r", encoding="utf-8") as f:
         row_count = sum(1 for _ in f) - 1  # Subtract header
-    record_audit_log("bronze_zones", dest_path, sha256_hex, row_count)
-    print(f"[OK] Saved {dest_path} ({row_count} zones, SHA-256: {sha256_hex[:12]}...)")
+    record_audit_log("bronze_zones", dest_path, row_count)
+    size_kib = dest_path.stat().st_size / 1024
+    print(f"[OK] Saved {dest_path} ({row_count} zones, {size_kib:.1f} KiB)")
     return dest_path
 
 
@@ -112,11 +109,12 @@ def ingest_taxi_month(month: str, force: bool = False) -> Path:
             raise IOError(f'Parquet file has no rows: {path}')
         return row_count
 
-    sha256_hex = stream_download_atomic(url, dest_path, validate=row_count_of)
+    stream_download_atomic(url, dest_path, validate=row_count_of)
     row_count = row_count_of(dest_path)
 
-    record_audit_log("bronze_taxi", dest_path, sha256_hex, row_count)
-    print(f"[OK] Saved {dest_path} ({row_count:,} rows, SHA-256: {sha256_hex[:12]}...)")
+    record_audit_log("bronze_taxi", dest_path, row_count)
+    size_mib = dest_path.stat().st_size / (1024 * 1024)
+    print(f"[OK] Saved {dest_path} ({row_count:,} rows, {size_mib:.1f} MiB)")
     return dest_path
 
 

@@ -1,4 +1,4 @@
-"""Local read-only dashboard and JSON API for the NYC Taxi warehouse."""
+"""Local read-only dashboard and JSON API with RBAC for the NYC Taxi warehouse."""
 import json
 import logging
 from datetime import date, timedelta
@@ -6,24 +6,47 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
-from psycopg.rows import dict_row
 from psycopg import sql
+from psycopg.rows import dict_row
 
+from src.auth import (
+    DEFAULT_SESSION_TTL,
+    SESSION_COOKIE_NAME,
+    SPA_ROUTES,
+    create_session_token,
+    get_session_user,
+    is_api_authorized,
+    public_demo_accounts,
+    verify_credentials,
+)
 from src.config import BASE_DIR, connection_kwargs
 from src.ingestion.taxi import validate_month_arg
 
-ASSETS = {
-    '/': ('index.html', 'text/html'),
+STATIC_ASSETS = {
     '/styles.css': ('styles.css', 'text/css'),
+    '/charts.js': ('charts.js', 'text/javascript'),
     '/app.js': ('app.js', 'text/javascript'),
 }
-API_ROUTES = {'/api/catalog', '/api/analytics', '/api/distance', '/api/pipeline', '/api/gold'}
+SPA_ENTRY_PATHS = frozenset({'/', '/login'}) | SPA_ROUTES
+
+API_ROUTES = frozenset({
+    '/api/catalog',
+    '/api/analytics',
+    '/api/distance',
+    '/api/pipeline',
+    '/api/gold',
+    '/api/transport/corridors',
+    '/api/business/economics',
+    '/api/de/warehouse-summary',
+})
+
 DATASETS = {
     'fact_trip': """
         SELECT t.trip_id, t.source_row, t.pickup_datetime, t.dropoff_datetime,
+               t.pickup_date, t.pickup_hour, t.pickup_location_id, t.dropoff_location_id,
                pu.zone_name AS pickup_zone, dof.zone_name AS dropoff_zone,
                d.iso_weekday, w.temperature_c, w.precipitation_mm, t.trip_distance,
-               t.fare_amount, t.total_amount, t.duration_minutes
+               t.fare_amount, t.tip_amount, t.total_amount, t.duration_minutes, t.payment_type
         FROM (SELECT * FROM gold.fact_trip WHERE data_month=%s
               ORDER BY source_row LIMIT 25 OFFSET %s) t
         JOIN gold.dim_zone pu ON pu.location_id=t.pickup_location_id
@@ -39,6 +62,7 @@ DATASETS = {
     'agg_daily_trips': 'SELECT * FROM gold.agg_daily_trips WHERE data_month=%s ORDER BY pickup_date LIMIT 25 OFFSET %s',
     'agg_zone_revenue': 'SELECT * FROM gold.agg_zone_revenue WHERE data_month=%s ORDER BY total_revenue DESC, location_id LIMIT 25 OFFSET %s',
 }
+
 DATASET_COUNTS = {
     'fact_trip': 'SELECT count(*) AS total FROM gold.fact_trip WHERE data_month=%s',
     'dim_date': 'SELECT count(*) AS total FROM gold.dim_date WHERE date_key >= %s AND date_key < %s',
@@ -47,6 +71,109 @@ DATASET_COUNTS = {
     'agg_hourly_zone': 'SELECT count(*) AS total FROM gold.agg_hourly_zone WHERE data_month=%s',
     'agg_daily_trips': 'SELECT count(*) AS total FROM gold.agg_daily_trips WHERE data_month=%s',
     'agg_zone_revenue': 'SELECT count(*) AS total FROM gold.agg_zone_revenue WHERE data_month=%s',
+}
+
+PAYMENT_LABELS = {
+    1: 'Credit card',
+    2: 'Cash',
+    3: 'No charge',
+    4: 'Dispute',
+    5: 'Unknown',
+    6: 'Voided',
+    0: 'Unrecorded',
+}
+
+TIP_BRACKET_LABELS = {
+    1: 'No tip (0%)',
+    2: 'Low (<10%)',
+    3: 'Standard (10–20%)',
+    4: 'Generous (20–30%)',
+    5: 'High (30%+)',
+}
+
+STAR_SCHEMA_TABLES = {
+    'fact_trip': {
+        'title': 'gold.fact_trip',
+        'kind': 'fact',
+        'badge': 'FACT TABLE',
+        'grain': 'One validated Yellow Taxi trip per row (monthly partitioned)',
+        'pk': ['data_month', 'trip_id'],
+        'fks': [
+            {'column': 'pickup_date', 'references': 'dim_date.date_key', 'target': 'dim_date', 'role': 'Calendar date'},
+            {'column': 'pickup_hour', 'references': 'dim_weather.hour_local', 'target': 'dim_weather', 'role': 'Hourly weather'},
+            {'column': 'pickup_location_id', 'references': 'dim_zone.location_id', 'target': 'dim_zone', 'role': 'Pickup role'},
+            {'column': 'dropoff_location_id', 'references': 'dim_zone.location_id', 'target': 'dim_zone', 'role': 'Drop-off role'},
+        ],
+        'derived_from': [],
+        'description': 'Central partitioned fact table storing validated trip metrics, deterministic MD5 trip_id, and foreign keys to all dimensions.',
+    },
+    'dim_date': {
+        'title': 'gold.dim_date',
+        'kind': 'dimension',
+        'badge': 'DIMENSION',
+        'grain': 'One row per calendar date in loaded months',
+        'pk': ['date_key'],
+        'fks': [],
+        'derived_from': [],
+        'description': 'Calendar dimension with year, month, day_of_month, iso_weekday (1=Mon..7=Sun), and is_weekend flag.',
+    },
+    'dim_zone': {
+        'title': 'gold.dim_zone',
+        'kind': 'role_dimension',
+        'badge': 'ROLE-PLAYING DIM',
+        'grain': 'One row per NYC TLC taxi zone LocationID',
+        'pk': ['location_id'],
+        'fks': [],
+        'derived_from': [],
+        'description': 'Role-playing spatial dimension referenced twice by fact_trip (pickup_location_id and dropoff_location_id) without duplicating zone rows.',
+    },
+    'dim_weather': {
+        'title': 'gold.dim_weather',
+        'kind': 'dimension',
+        'badge': 'DIMENSION',
+        'grain': 'One row per America/New_York local hour',
+        'pk': ['hour_local'],
+        'fks': [],
+        'derived_from': [],
+        'description': 'Hourly Manhattan reference weather dimension with temperature_c, precipitation_mm, and DST-safe observation count.',
+    },
+    'agg_hourly_zone': {
+        'title': 'gold.agg_hourly_zone',
+        'kind': 'mart',
+        'badge': 'GOLD MART',
+        'grain': 'data_month + pickup_hour + pickup location_id',
+        'pk': ['data_month', 'pickup_hour', 'location_id'],
+        'fks': [
+            {'column': 'pickup_hour', 'references': 'dim_weather.hour_local', 'target': 'dim_weather', 'role': 'Weather hour'},
+            {'column': 'location_id', 'references': 'dim_zone.location_id', 'target': 'dim_zone', 'role': 'Pickup zone'},
+        ],
+        'derived_from': ['fact_trip'],
+        'description': 'Pre-aggregated hourly pickup demand, revenue, base fare, distance, and duration mart built from fact_trip.',
+    },
+    'agg_daily_trips': {
+        'title': 'gold.agg_daily_trips',
+        'kind': 'mart',
+        'badge': 'GOLD MART',
+        'grain': 'data_month + pickup_date',
+        'pk': ['data_month', 'pickup_date'],
+        'fks': [
+            {'column': 'pickup_date', 'references': 'dim_date.date_key', 'target': 'dim_date', 'role': 'Pickup date'},
+        ],
+        'derived_from': ['fact_trip'],
+        'description': 'Daily trip counts, total revenue, average distance, and average duration reconciled against fact_trip.',
+    },
+    'agg_zone_revenue': {
+        'title': 'gold.agg_zone_revenue',
+        'kind': 'mart',
+        'badge': 'GOLD MART',
+        'grain': 'data_month + pickup location_id',
+        'pk': ['data_month', 'location_id'],
+        'fks': [
+            {'column': 'location_id', 'references': 'dim_zone.location_id', 'target': 'dim_zone', 'role': 'Pickup zone'},
+        ],
+        'derived_from': ['fact_trip'],
+        'description': 'Monthly pickup zone rollup with trip count, total revenue, and average base fare.',
+    },
 }
 
 
@@ -74,19 +201,7 @@ def summarize_weather_groups(hourly):
     ]
 
 
-def catalog(conn):
-    return dict(
-        months=conn.execute("""
-            SELECT data_month, bool_or(status='success') AS has_gold,
-                   coalesce(min(source_kind) FILTER (WHERE status='success'), min(source_kind)) AS source_kind,
-                   to_char(data_month, 'YYYY-MM') AS month
-            FROM audit.pipeline_runs GROUP BY data_month ORDER BY data_month DESC
-        """).fetchall(),
-        zones=conn.execute('SELECT location_id, borough, zone_name FROM gold.dim_zone ORDER BY borough, zone_name').fetchall(),
-    )
-
-
-def analytics(conn, start, end, param, distance_only=False):
+def _parse_filters(start, end, param):
     borough = param('borough', '') or None
     zone_value = param('zone', '')
     zone = int(zone_value) if zone_value else None
@@ -105,8 +220,33 @@ def analytics(conn, start, end, param, distance_only=False):
     hour = int(hour_value) if hour_value else None
     if hour is not None and not 0 <= hour <= 23:
         raise ValueError('Invalid hour filter')
-    args = dict(start=start, end=end, date_from=date_from, date_to=date_to,
-                borough=borough, zone=zone, weather=weather, hour=hour)
+    args = dict(
+        start=start,
+        end=end,
+        date_from=date_from,
+        date_to=date_to,
+        borough=borough,
+        zone=zone,
+        weather=weather,
+        hour=hour,
+    )
+    return role, location_column, args
+
+
+def catalog(conn):
+    return dict(
+        months=conn.execute("""
+            SELECT data_month, bool_or(status='success') AS has_gold,
+                   coalesce(min(source_kind) FILTER (WHERE status='success'), min(source_kind)) AS source_kind,
+                   to_char(data_month, 'YYYY-MM') AS month
+            FROM audit.pipeline_runs GROUP BY data_month ORDER BY data_month DESC
+        """).fetchall(),
+        zones=conn.execute('SELECT location_id, borough, zone_name FROM gold.dim_zone ORDER BY borough, zone_name').fetchall(),
+    )
+
+
+def analytics(conn, start, end, param, distance_only=False):
+    role, location_column, args = _parse_filters(start, end, param)
     zone_filter = """
         AND (%(borough)s::text IS NULL OR z.borough=%(borough)s)
         AND (%(zone)s::integer IS NULL OR z.location_id=%(zone)s)
@@ -200,6 +340,167 @@ def analytics(conn, start, end, param, distance_only=False):
     return dict(hourly=hourly, zones=zones, weather_groups=weather_groups)
 
 
+def transport_corridors(conn, start, end, param):
+    role, _, args = _parse_filters(start, end, param)
+    role_alias = sql.Identifier('pu' if role == 'pickup' else 'dof')
+    filter_sql = sql.SQL("""
+        AND (%(borough)s::text IS NULL OR {alias}.borough=%(borough)s)
+        AND (%(zone)s::integer IS NULL OR {alias}.location_id=%(zone)s)
+        AND (%(hour)s::integer IS NULL OR extract(hour FROM w.hour_local)=%(hour)s)
+        AND (%(weather)s='all' OR (w.precipitation_mm>0)=(%(weather)s='wet'))
+    """).format(alias=role_alias)
+
+    base_from = sql.SQL("""
+        FROM gold.fact_trip t
+        JOIN gold.dim_zone pu ON pu.location_id = t.pickup_location_id
+        JOIN gold.dim_zone dof ON dof.location_id = t.dropoff_location_id
+        JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
+        WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """) + filter_sql
+
+    top_corridors = conn.execute(sql.SQL("""
+        SELECT pu.zone_name AS pickup_zone, dof.zone_name AS dropoff_zone,
+               pu.borough AS pickup_borough, dof.borough AS dropoff_borough,
+               count(*)::bigint AS trips,
+               avg(t.trip_distance) AS avg_distance,
+               avg(t.duration_minutes) AS avg_duration,
+               sum(t.trip_distance) / nullif(sum(t.duration_minutes) / 60.0, 0) AS avg_speed_mph
+    """) + base_from + sql.SQL("""
+        GROUP BY 1, 2, 3, 4
+        ORDER BY trips DESC, pickup_zone, dropoff_zone
+        LIMIT 12
+    """), args).fetchall()
+
+    borough_flows = conn.execute(sql.SQL("""
+        SELECT pu.borough AS pickup_borough, dof.borough AS dropoff_borough,
+               (pu.borough = dof.borough) AS same_borough,
+               count(*)::bigint AS trips,
+               avg(t.trip_distance) AS avg_distance,
+               avg(t.duration_minutes) AS avg_duration
+    """) + base_from + sql.SQL("""
+        GROUP BY 1, 2, 3
+        ORDER BY trips DESC, pickup_borough, dropoff_borough
+        LIMIT 12
+    """), args).fetchall()
+
+    passengers = conn.execute(sql.SQL("""
+        SELECT CASE
+                 WHEN t.passenger_count IS NULL THEN 'Unrecorded'
+                 WHEN t.passenger_count = 0 THEN '0 passengers'
+                 WHEN t.passenger_count = 1 THEN '1 passenger'
+                 WHEN t.passenger_count = 2 THEN '2 passengers'
+                 WHEN t.passenger_count = 3 THEN '3 passengers'
+                 ELSE '4+ passengers'
+               END AS group_label,
+               CASE
+                 WHEN t.passenger_count IS NULL THEN 99
+                 WHEN t.passenger_count >= 4 THEN 4
+                 ELSE t.passenger_count
+               END AS sort_order,
+               count(*)::bigint AS trips,
+               avg(t.trip_distance) AS avg_distance,
+               avg(t.duration_minutes) AS avg_duration
+    """) + base_from + sql.SQL("""
+        GROUP BY 1, 2
+        ORDER BY sort_order
+    """), args).fetchall()
+
+    return dict(top_corridors=top_corridors, borough_flows=borough_flows, passengers=passengers)
+
+
+def business_economics(conn, start, end, param):
+    _, location_column, args = _parse_filters(start, end, param)
+    zone_filter = """
+        AND (%(borough)s::text IS NULL OR z.borough=%(borough)s)
+        AND (%(zone)s::integer IS NULL OR z.location_id=%(zone)s)
+    """
+    weather_filter = """
+        AND (%(hour)s::integer IS NULL OR extract(hour FROM w.hour_local)=%(hour)s)
+        AND (%(weather)s='all' OR (w.precipitation_mm>0)=(%(weather)s='wet'))
+    """
+    filtered_from = sql.SQL("""
+        FROM gold.fact_trip t
+        JOIN gold.dim_zone z ON z.location_id = t.{location}
+        JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
+        WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """).format(location=sql.Identifier(location_column)) + sql.SQL(zone_filter + weather_filter)
+
+    raw_payments = conn.execute(sql.SQL("""
+        SELECT coalesce(t.payment_type, 0)::integer AS payment_code,
+               count(*)::bigint AS trips,
+               sum(t.total_amount) AS revenue,
+               sum(t.fare_amount) AS fares,
+               sum(coalesce(t.tip_amount, 0)) AS tips,
+               avg(t.fare_amount) AS avg_fare,
+               avg(coalesce(t.tip_amount, 0)) AS avg_tip,
+               avg(t.total_amount) AS avg_total
+    """) + filtered_from + sql.SQL(' GROUP BY 1 ORDER BY trips DESC'), args).fetchall()
+
+    payment_types = [
+        dict(row, payment_label=PAYMENT_LABELS.get(int(row['payment_code']), f"Type {row['payment_code']}"))
+        for row in raw_payments
+    ]
+
+    raw_brackets = conn.execute(sql.SQL("""
+        SELECT CASE
+                 WHEN coalesce(t.tip_amount, 0) <= 0 THEN 1
+                 WHEN coalesce(t.tip_amount, 0) / nullif(t.fare_amount, 0) < 0.10 THEN 2
+                 WHEN coalesce(t.tip_amount, 0) / nullif(t.fare_amount, 0) < 0.20 THEN 3
+                 WHEN coalesce(t.tip_amount, 0) / nullif(t.fare_amount, 0) < 0.30 THEN 4
+                 ELSE 5
+               END AS bracket_id,
+               count(*)::bigint AS trips,
+               sum(t.total_amount) AS revenue,
+               avg(t.total_amount) AS avg_total,
+               avg(coalesce(t.tip_amount, 0)) AS avg_tip
+    """) + filtered_from + sql.SQL(' GROUP BY 1 ORDER BY 1'), args).fetchall()
+
+    tip_brackets = [
+        dict(row, bracket=TIP_BRACKET_LABELS.get(int(row['bracket_id']), 'Other'))
+        for row in raw_brackets
+    ]
+
+    borough_comparison = conn.execute(sql.SQL("""
+        WITH pu_agg AS (
+            SELECT pu.borough, count(*)::bigint AS pickup_trips, sum(t.total_amount) AS pickup_revenue
+            FROM gold.fact_trip t
+            JOIN gold.dim_zone pu ON pu.location_id = t.pickup_location_id
+            JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
+            WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+        """) + sql.SQL(weather_filter) + sql.SQL("""
+            GROUP BY 1
+        ),
+        do_agg AS (
+            SELECT dof.borough, count(*)::bigint AS dropoff_trips, sum(t.total_amount) AS dropoff_revenue
+            FROM gold.fact_trip t
+            JOIN gold.dim_zone dof ON dof.location_id = t.dropoff_location_id
+            JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
+            WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+        """) + sql.SQL(weather_filter) + sql.SQL("""
+            GROUP BY 1
+        )
+        SELECT coalesce(p.borough, d.borough) AS borough,
+               coalesce(p.pickup_trips, 0)::bigint AS pickup_trips,
+               coalesce(d.dropoff_trips, 0)::bigint AS dropoff_trips,
+               coalesce(p.pickup_revenue, 0) AS pickup_revenue,
+               coalesce(d.dropoff_revenue, 0) AS dropoff_revenue
+        FROM pu_agg p FULL OUTER JOIN do_agg d USING (borough)
+        ORDER BY greatest(coalesce(p.pickup_revenue, 0), coalesce(d.dropoff_revenue, 0)) DESC
+    """), args).fetchall()
+
+    return dict(
+        payment_types=payment_types,
+        tip_brackets=tip_brackets,
+        borough_comparison=borough_comparison,
+    )
+
+
+def _strip_bronze_sha(files):
+    if not files:
+        return []
+    return [{k: v for k, v in item.items() if k != 'sha256'} for item in files]
+
+
 def pipeline(conn, month, run_id, reason, page=1):
     runs = conn.execute("""
         SELECT run_id, status, source_kind, started_at, finished_at, rows_read, rows_loaded, rows_rejected
@@ -210,9 +511,13 @@ def pipeline(conn, month, run_id, reason, page=1):
     if not run_id:
         run_id = next((r['run_id'] for r in runs if r['status'] == 'success'), runs[0]['run_id'] if runs else 0)
     run = conn.execute("""
-        SELECT run_id, status, source_kind, finished_at, rows_read, rows_loaded, rows_rejected, bronze_files, preview
+        SELECT run_id, status, source_kind, started_at, finished_at, rows_read, rows_loaded, rows_rejected, bronze_files, preview
         FROM audit.pipeline_runs WHERE data_month=%s AND run_id=%s
     """, (month, run_id)).fetchone()
+    if run is not None:
+        run = dict(run)
+        if run.get('bronze_files') is not None:
+            run['bronze_files'] = _strip_bronze_sha(run['bronze_files'])
     result = dict(runs=runs, run=run, reasons=[], rejected=[], page=1, total_pages=1, total_rows=0)
     if run and run['bronze_files'] is not None:
         result['reasons'] = conn.execute("""
@@ -254,29 +559,151 @@ def dataset(conn, name, start, end, page=1):
     return dict(table=name, rows=rows, page=current_page, total_pages=total_pages, total_rows=total_rows)
 
 
+def warehouse_summary(conn, start, end):
+    columns_by_table = {}
+    col_rows = conn.execute("""
+        SELECT table_name, column_name, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_schema = 'gold'
+        ORDER BY table_name, ordinal_position
+    """).fetchall()
+    for col in col_rows:
+        columns_by_table.setdefault(col['table_name'], []).append({
+            'name': col['column_name'],
+            'type': col['data_type'],
+            'nullable': col['is_nullable'] == 'YES',
+        })
+
+    tables = {}
+    for name, meta in STAR_SCHEMA_TABLES.items():
+        if name == 'dim_zone':
+            count_args = ()
+        elif name in ('dim_date', 'dim_weather'):
+            count_args = (start, end)
+        else:
+            count_args = (start,)
+        row_count = int(conn.execute(DATASET_COUNTS[name], count_args).fetchone()['total'])
+        tables[name] = {
+            **meta,
+            'name': name,
+            'row_count': row_count,
+            'columns': columns_by_table.get(name, []),
+        }
+
+    reconciliation = conn.execute("""
+        SELECT 'fact_trip' AS table_name, count(*)::bigint AS trip_count, coalesce(sum(total_amount), 0) AS total_revenue
+        FROM gold.fact_trip WHERE data_month = %s
+        UNION ALL
+        SELECT 'agg_hourly_zone', coalesce(sum(trip_count), 0)::bigint, coalesce(sum(total_revenue), 0)
+        FROM gold.agg_hourly_zone WHERE data_month = %s
+        UNION ALL
+        SELECT 'agg_daily_trips', coalesce(sum(trip_count), 0)::bigint, coalesce(sum(total_revenue), 0)
+        FROM gold.agg_daily_trips WHERE data_month = %s
+        UNION ALL
+        SELECT 'agg_zone_revenue', coalesce(sum(trip_count), 0)::bigint, coalesce(sum(total_revenue), 0)
+        FROM gold.agg_zone_revenue WHERE data_month = %s
+    """, (start, start, start, start)).fetchall()
+
+    partitions = conn.execute("""
+        SELECT to_char(data_month, 'YYYY-MM') AS month,
+               sum(trip_count)::bigint AS trips,
+               coalesce(sum(total_revenue), 0) AS revenue,
+               count(*)::integer AS days
+        FROM gold.agg_daily_trips
+        GROUP BY data_month
+        ORDER BY data_month
+    """).fetchall()
+
+    return dict(
+        tables=tables,
+        reconciliation=reconciliation,
+        partitions=partitions,
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
-    def send_body(self, status, body, kind):
+    def send_body(self, status, body, kind, extra_headers=None):
         self.send_response(status)
         self.send_header('Content-Type', f'{kind}; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'")
+        if extra_headers:
+            for header_name, header_value in extra_headers:
+                self.send_header(header_name, header_value)
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, status, data):
-        self.send_body(status, json.dumps(data, default=str, allow_nan=False).encode(), 'application/json')
+    def send_json(self, status, data, extra_headers=None):
+        self.send_body(status, json.dumps(data, default=str, allow_nan=False).encode(), 'application/json', extra_headers)
+
+    def _read_json_body(self):
+        raw_len = self.headers.get('Content-Length')
+        if not raw_len:
+            return {}
+        length = int(raw_len)
+        if length < 0 or length > 8192:
+            raise ValueError('Invalid request body size')
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode('utf-8'))
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        try:
+            if url.path == '/api/auth/login':
+                body = self._read_json_body()
+                username = body.get('username', '')
+                password = body.get('password', '')
+                user = verify_credentials(username, password)
+                if user is None:
+                    self.send_json(401, {'error': 'Invalid username or password.'})
+                    return
+                token = create_session_token(user)
+                cookie = f'{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={DEFAULT_SESSION_TTL}'
+                self.send_json(200, {'authenticated': True, 'user': user}, extra_headers=[('Set-Cookie', cookie)])
+                return
+            if url.path == '/api/auth/logout':
+                cookie = f'{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+                self.send_json(200, {'authenticated': False}, extra_headers=[('Set-Cookie', cookie)])
+                return
+            self.send_json(404, {'error': 'Endpoint not found'})
+        except (ValueError, json.JSONDecodeError):
+            self.send_json(400, {'error': 'Malformed JSON request.'})
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path in ASSETS:
-            filename, kind = ASSETS[url.path]
+        if url.path in STATIC_ASSETS:
+            filename, kind = STATIC_ASSETS[url.path]
             self.send_body(200, (BASE_DIR / 'dashboard' / filename).read_bytes(), kind)
+            return
+        if url.path in SPA_ENTRY_PATHS:
+            self.send_body(200, (BASE_DIR / 'dashboard' / 'index.html').read_bytes(), 'text/html')
+            return
+        if url.path == '/api/health':
+            self.send_json(200, {'status': 'ok'})
+            return
+        if url.path == '/api/auth/me':
+            user = get_session_user(self.headers)
+            if user is None:
+                self.send_json(200, {'authenticated': False, 'demo_accounts': public_demo_accounts()})
+            else:
+                self.send_json(200, {'authenticated': True, 'user': user})
             return
         if url.path not in API_ROUTES:
             self.send_json(404, {'error': 'Endpoint not found'})
             return
+
+        user = get_session_user(self.headers)
+        authorized, auth_status, auth_message = is_api_authorized(user, url.path)
+        if not authorized:
+            self.send_json(auth_status, {'error': auth_message})
+            return
+
         try:
             params = parse_qs(url.query, max_num_fields=12)
 
@@ -295,8 +722,14 @@ class Handler(BaseHTTPRequestHandler):
                         data = analytics(conn, start, end, param)
                     elif url.path == '/api/distance':
                         data = analytics(conn, start, end, param, distance_only=True)
+                    elif url.path == '/api/transport/corridors':
+                        data = transport_corridors(conn, start, end, param)
+                    elif url.path == '/api/business/economics':
+                        data = business_economics(conn, start, end, param)
                     elif url.path == '/api/pipeline':
                         data = pipeline(conn, start, int(param('run', 0)), param('reason', None), int(param('page', 1)))
+                    elif url.path == '/api/de/warehouse-summary':
+                        data = warehouse_summary(conn, start, end)
                     else:
                         data = dataset(conn, param('table', 'fact_trip'), start, end, int(param('page', 1)))
             self.send_json(200, data)

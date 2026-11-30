@@ -102,7 +102,7 @@ def verify_month(month):
         {
             'file': item.get('file'),
             'rows': item.get('rows'),
-            'sha256': (item.get('sha256') or '')[:12],
+            'bytes': item.get('bytes'),
         }
         for item in (bronze_files or [])
     ]
@@ -139,7 +139,8 @@ def verify_month(month):
 
     print(f"\n=== 3-Layer Verification Summary ({month}, run_id={run_id}, source={source_kind}) ===")
     file_desc = ', '.join(
-        f"{f['file']}({f['sha256']}...)" for f in files_info
+        f"{f['file']}({f['rows']:,} rows)" if f.get('rows') is not None else str(f['file'])
+        for f in files_info
     ) or 'none'
     print(f"[1. BRONZE]             rows_read={rows_read:,} | files={file_desc}")
     print(
