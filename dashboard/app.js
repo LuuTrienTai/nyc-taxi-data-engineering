@@ -600,9 +600,13 @@ function buildHeatmapLookup(hourly, mode) {
   };
 }
 
-function groupBoroughs(zones) {
+const NYC_BOROUGHS = new Set(['Bronx', 'Brooklyn', 'Manhattan', 'Queens', 'Staten Island']);
+
+function groupBoroughs(zones, nycBoroughsOnly = false) {
   const byBorough = new Map();
   for (const row of zones) {
+    // Transport comparisons can omit TLC's special "Unknown", "N/A" and EWR rows.
+    if (nycBoroughsOnly && !NYC_BOROUGHS.has(String(row.borough || '').trim())) continue;
     const entry = byBorough.get(row.borough) || {
       borough: row.borough,
       trips: 0,
@@ -759,7 +763,7 @@ function renderTransportSpatial() {
   const zones = state.stats.zones || [];
   const level = $('tr-spatial-level').value;
   const roleTitle = $('location-role').value === 'pickup' ? 'pickup' : 'drop-off';
-  const byBorough = groupBoroughs(zones).sort((a, b) => b.trips - a.trips);
+  const byBorough = groupBoroughs(zones, true).sort((a, b) => b.trips - a.trips);
 
   if (level === 'borough') {
     $('tr-zone-title').textContent = `Top ${roleTitle} boroughs by trips`;
@@ -840,6 +844,7 @@ function renderTransportSpatial() {
   });
 
   TaxiCharts.renderGroupedBarChart($('tr-borough-speed-chart'), {
+    scaleEachSeries: true,
     series: [
       { key: 'speed', label: 'Avg speed (mph)', color: '#1E40AF', format: (v) => `${decimal.format(v)} mph` },
       { key: 'duration', label: 'Avg duration (min)', color: '#D97706', format: (v) => `${decimal.format(v)} min` },
@@ -851,7 +856,9 @@ function renderTransportSpatial() {
         speed: b.duration > 0 ? b.distance / (b.duration / 60) : 0,
         duration: b.trips > 0 ? b.duration / b.trips : 0,
       },
+      detail: `${b.borough} — Avg speed: ${decimal.format(b.duration > 0 ? b.distance / (b.duration / 60) : 0)} mph · Avg duration: ${decimal.format(b.trips > 0 ? b.duration / b.trips : 0)} min`,
     })),
+    defaultPrompt: 'Each metric is scaled independently. Select a borough to inspect the actual values.',
   });
 
   const flows = state.corridors?.borough_flows || [];

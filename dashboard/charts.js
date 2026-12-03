@@ -233,6 +233,10 @@
       1,
       ...groups.flatMap((g) => series.map((s) => Number(g.values?.[s.key] || 0)))
     );
+    const maxBySeries = Object.fromEntries(series.map((s) => [
+      s.key,
+      Math.max(1, ...groups.map((g) => Number(g.values?.[s.key] || 0))),
+    ]));
 
     const wrap = el('div', undefined, 'viz-wrap');
     wrap.append(makeLegend(series));
@@ -255,10 +259,12 @@
       const bars = el('span', undefined, 'grouped-bars');
       series.forEach((s, sIdx) => {
         const val = Math.max(0, Number(group.values?.[s.key] || 0));
-        const pct = val > 0 ? Math.max(2.5, (val / maxVal) * 100) : 0.5;
+        const scaleMax = config.scaleEachSeries ? maxBySeries[s.key] : maxVal;
+        const pct = val > 0 ? Math.max(2.5, (val / scaleMax) * 100) : 0;
         const bar = el('i', undefined, 'grouped-bar-item');
         bar.style.height = pct.toFixed(2) + '%';
         bar.style.background = s.color || PALETTE[sIdx % PALETTE.length];
+        bar.title = `${s.label}: ${(s.format || formatValue)(val)}`;
         bars.append(bar);
       });
 

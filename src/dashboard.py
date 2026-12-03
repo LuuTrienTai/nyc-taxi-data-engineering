@@ -287,19 +287,35 @@ def analytics(conn, start, end, param, distance_only=False):
             FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.dropoff_location_id
             WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """
+    duration_source = ("""
+        SELECT t.pickup_hour AS hour_local, sum(t.duration_minutes) AS duration
+        FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.{location}
+        JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
+        WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """.format(location=location_column) if role == 'pickup' else """
+        SELECT NULL::timestamp AS hour_local, 0::double precision AS duration
+        FROM gold.dim_zone z JOIN gold.dim_weather w ON FALSE WHERE FALSE
+    """)
     hourly = conn.execute(sql.SQL("""
         WITH demand AS (
             {demand}
     """).format(demand=sql.SQL(demand_source)) +
         sql.SQL(zone_filter) + sql.SQL("""
             GROUP BY 1
+        ), actual_duration AS (
+            {duration_source}
+    """).format(duration_source=sql.SQL(duration_source)) +
+        sql.SQL(zone_filter + weather_filter) + sql.SQL("""
+            GROUP BY 1
         )
         SELECT w.hour_local, extract(isodow FROM w.hour_local)::integer AS iso_weekday,
                w.temperature_c, w.precipitation_mm, (w.precipitation_mm>0) AS wet,
                w.observations, coalesce(d.trips,0)::bigint AS trips,
                coalesce(d.revenue,0) AS revenue, coalesce(d.fares,0) AS fares,
-               coalesce(d.distance,0) AS distance, coalesce(d.duration,0) AS duration
+               coalesce(d.distance,0) AS distance,
+               coalesce(nullif(d.duration, 0), ad.duration, 0) AS duration
         FROM gold.dim_weather w LEFT JOIN demand d ON d.hour_local=w.hour_local
+        LEFT JOIN actual_duration ad ON ad.hour_local=w.hour_local
         WHERE w.hour_local >= %(date_from)s AND w.hour_local < %(date_to)s + interval '1 day'
     """) + sql.SQL(weather_filter + ' ORDER BY w.hour_local'), args).fetchall()
 
@@ -319,19 +335,34 @@ def analytics(conn, start, end, param, distance_only=False):
             FROM gold.fact_trip t JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
             WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """
+    zone_duration_source = ("""
+        SELECT t.{location} AS location_id, sum(t.duration_minutes) AS duration
+        FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.{location}
+        JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
+        WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """.format(location=location_column) if role == 'pickup' else """
+        SELECT NULL::integer AS location_id, 0::double precision AS duration
+        FROM gold.dim_zone z JOIN gold.dim_weather w ON FALSE WHERE FALSE
+    """)
     zones = conn.execute(sql.SQL("""
         WITH metrics AS (
             {zone_source}
     """).format(zone_source=sql.SQL(zone_source)) +
         sql.SQL(weather_filter + """
             GROUP BY 1
+        ), actual_duration AS (
+            {duration_source}
+    """).format(duration_source=sql.SQL(zone_duration_source)) +
+        sql.SQL(zone_filter + weather_filter) + sql.SQL("""
+            GROUP BY 1
         )
         SELECT z.location_id, z.zone_name, z.borough, m.trips, m.revenue,
                m.fares / nullif(m.trips, 0) AS average_fare,
                m.distance / nullif(m.trips, 0) AS average_distance,
-               m.duration / nullif(m.trips, 0) AS average_duration,
-               m.fares, m.distance, m.duration
-        FROM metrics m JOIN gold.dim_zone z USING (location_id) WHERE TRUE
+               coalesce(nullif(m.duration, 0), ad.duration) / nullif(m.trips, 0) AS average_duration,
+               m.fares, m.distance, coalesce(nullif(m.duration, 0), ad.duration, 0) AS duration
+        FROM metrics m JOIN gold.dim_zone z USING (location_id)
+        LEFT JOIN actual_duration ad USING (location_id) WHERE TRUE
     """) + sql.SQL(zone_filter) + sql.SQL("""
         ORDER BY trips DESC, location_id
     """), args).fetchall()
