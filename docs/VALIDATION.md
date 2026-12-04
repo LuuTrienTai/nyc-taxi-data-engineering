@@ -16,8 +16,6 @@ Môi trường kiểm thử chạy PostgreSQL cục bộ và fixture. Docker Des
 
 ## Lặp lại các bước chính
 
-Chạy trong project fixture đã nạp tháng 01 từ [hướng dẫn demo](DEMO_VI.md).
-
 ```bash
 docker compose run --rm runner python -m pytest -q
 docker compose run --rm runner dbt build --project-dir dbt --profiles-dir dbt
@@ -26,12 +24,11 @@ docker compose run --rm runner python -m src.verify --month 2025-01
 docker compose run --rm -e DATA_DIR=/opt/project/data/demo runner python -m scripts.integration_check
 ```
 
-Để demo rollback, chạy lệnh đầu dưới đây. Lệnh đó phải kết thúc với lỗi mô phỏng. Lệnh verify kế tiếp vẫn phải PASS.
+Để kiểm tra rollback, chạy lệnh đầu dưới đây. Lệnh đó phải kết thúc với lỗi mô phỏng. Lệnh verify kế tiếp vẫn phải PASS.
 
 ```bash
 docker compose run --rm -e DATA_DIR=/opt/project/data/demo runner python -m src.pipeline --month 2025-01 --skip-download --fail-after-batch
 docker compose run --rm runner python -m src.verify --month 2025-01
-docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < docs/demo_checks.sql
 ```
 
 Chạy benchmark trên dữ liệu thật để xem PostgreSQL thực thi hai truy vấn tương đương. Thời gian phụ thuộc dữ liệu, máy và trạng thái cache.
