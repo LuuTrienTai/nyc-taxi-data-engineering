@@ -3,10 +3,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from src.dashboard import (
+    STATIC_ASSETS,
+    _parse_filters,
     _strip_bronze_sha,
     analytics,
     business_economics,
+    catalog,
     pipeline,
+    summarize_weather_conditions,
     summarize_weather_groups,
     transport_corridors,
 )
@@ -62,7 +66,7 @@ class QualityAndDashboardTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'location role'):
             analytics(conn, start, end, lambda k, d: 'invalid' if k == 'location_role' else d)
-        with self.assertRaisesRegex(ValueError, 'outside the selected month'):
+        with self.assertRaisesRegex(ValueError, 'outside the loaded data range'):
             analytics(conn, start, end, lambda k, d: '2025-02-01' if k == 'date_to' else d)
         with self.assertRaisesRegex(ValueError, 'weather filter'):
             analytics(conn, start, end, lambda k, d: 'storm' if k == 'weather' else d)
@@ -100,6 +104,91 @@ class QualityAndDashboardTests(unittest.TestCase):
         conn.execute.return_value.fetchone.return_value = run_row
         res = pipeline(conn, date(2025, 1, 1), 0, None, 1)
         self.assertNotIn('sha256', res['run']['bronze_files'][0])
+
+    def test_cross_month_and_cross_year_date_filters(self):
+        from datetime import date
+        start, end = date(2024, 11, 1), date(2026, 1, 1)
+        role, col, args = _parse_filters(
+            start,
+            end,
+            lambda k, d: {'date_from': '2024-11-15', 'date_to': '2025-12-31'}.get(k, d),
+        )
+        self.assertEqual(role, 'pickup')
+        self.assertEqual(col, 'pickup_location_id')
+        self.assertEqual(args['date_from'], date(2024, 11, 15))
+        self.assertEqual(args['date_to'], date(2025, 12, 31))
+        self.assertEqual(args['month_from'], date(2024, 11, 1))
+        self.assertEqual(args['month_to'], date(2025, 12, 1))
+
+        with self.assertRaisesRegex(ValueError, 'outside the loaded data range'):
+            _parse_filters(start, end, lambda k, d: {'date_from': '2024-10-31', 'date_to': '2025-01-10'}.get(k, d))
+
+    def test_weather_conditions_summary(self):
+        hourly = [
+            {'temperature_c': 14.0, 'precipitation_mm': 0.0, 'trips': 100, 'revenue': 2000.0, 'fares': 1500.0, 'distance': 300.0, 'duration': 900.0},
+            {'temperature_c': 2.0, 'precipitation_mm': 0.0, 'trips': 80, 'revenue': 1600.0, 'fares': 1200.0, 'distance': 240.0, 'duration': 720.0},
+            {'temperature_c': 8.0, 'precipitation_mm': 1.2, 'trips': 60, 'revenue': 1500.0, 'fares': 1100.0, 'distance': 180.0, 'duration': 600.0},
+            {'temperature_c': 9.0, 'precipitation_mm': 3.5, 'trips': 40, 'revenue': 1100.0, 'fares': 800.0, 'distance': 120.0, 'duration': 480.0},
+            {'temperature_c': -2.0, 'precipitation_mm': 0.8, 'trips': 50, 'revenue': 1250.0, 'fares': 900.0, 'distance': 150.0, 'duration': 600.0},
+        ]
+        summary = summarize_weather_conditions(hourly)
+        self.assertEqual(
+            [item['key'] for item in summary],
+            ['clear_mild', 'cold_dry', 'light_rain', 'heavy_rain', 'snow_freezing'],
+        )
+        clear = summary[0]
+        self.assertEqual(clear['hours'], 1)
+        self.assertEqual(clear['revenue_per_hour'], 2000.0)
+        self.assertEqual(clear['avg_revenue_per_trip'], 20.0)
+        self.assertEqual(clear['avg_speed_mph'], 20.0)
+        heavy = summary[3]
+        self.assertAlmostEqual(heavy['extras_share_pct'], (300.0 / 1100.0) * 100.0)
+
+    def test_catalog_date_bounds_defaults_to_latest_month(self):
+        from datetime import date
+        conn = MagicMock()
+        months = [
+            {'data_month': date(2025, 3, 1), 'has_gold': True, 'source_kind': 'tlc', 'month': '2025-03'},
+            {'data_month': date(2025, 2, 1), 'has_gold': True, 'source_kind': 'tlc', 'month': '2025-02'},
+            {'data_month': date(2025, 1, 1), 'has_gold': True, 'source_kind': 'tlc', 'month': '2025-01'},
+        ]
+        conn.execute.return_value.fetchall.side_effect = [months, []]
+        res = catalog(conn)
+        self.assertEqual(res['date_bounds'], {
+            'min_date': '2025-01-01',
+            'max_date': '2025-03-31',
+            'default_from': '2025-03-01',
+            'default_to': '2025-03-31',
+            'loaded_months': ['2025-01', '2025-02', '2025-03'],
+        })
+
+    def test_map_assets_and_geojson_valid(self):
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        for route in (
+            '/assets/leaflet.css',
+            '/assets/leaflet.js',
+            '/assets/nyc_boroughs.geojson',
+            '/assets/nyc_taxi_zones.geojson',
+        ):
+            self.assertIn(route, STATIC_ASSETS)
+            rel_path, _ = STATIC_ASSETS[route]
+            self.assertTrue((root / 'dashboard' / rel_path).is_file(), f'Missing {rel_path}')
+
+        boroughs = json.loads((root / 'dashboard' / 'assets' / 'nyc_boroughs.geojson').read_text(encoding='utf-8'))
+        self.assertEqual(boroughs['type'], 'FeatureCollection')
+        self.assertEqual(
+            {f['properties']['borough'] for f in boroughs['features']},
+            {'Bronx', 'Brooklyn', 'Manhattan', 'Queens', 'Staten Island'},
+        )
+
+        zones = json.loads((root / 'dashboard' / 'assets' / 'nyc_taxi_zones.geojson').read_text(encoding='utf-8'))
+        self.assertEqual(zones['type'], 'FeatureCollection')
+        self.assertGreaterEqual(len(zones['features']), 260)
+        zone_ids = {int(f['properties']['location_id']) for f in zones['features']}
+        self.assertTrue({1, 132, 161}.issubset(zone_ids))
 
 
 if __name__ == '__main__':

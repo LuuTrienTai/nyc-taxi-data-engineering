@@ -26,6 +26,10 @@ STATIC_ASSETS = {
     '/styles.css': ('styles.css', 'text/css'),
     '/charts.js': ('charts.js', 'text/javascript'),
     '/app.js': ('app.js', 'text/javascript'),
+    '/assets/leaflet.css': ('assets/leaflet.css', 'text/css'),
+    '/assets/leaflet.js': ('assets/leaflet.js', 'text/javascript'),
+    '/assets/nyc_boroughs.geojson': ('assets/nyc_boroughs.geojson', 'application/json'),
+    '/assets/nyc_taxi_zones.geojson': ('assets/nyc_taxi_zones.geojson', 'application/json'),
 }
 SPA_ENTRY_PATHS = frozenset({'/', '/login'}) | SPA_ROUTES
 
@@ -177,6 +181,109 @@ STAR_SCHEMA_TABLES = {
 }
 
 
+def _next_month(month_start: date) -> date:
+    return (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def _loaded_date_bounds(conn):
+    row = conn.execute("""
+        SELECT min(data_month) AS min_month, max(data_month) AS max_month
+        FROM audit.pipeline_runs
+        WHERE status = 'success'
+    """).fetchone()
+    if not row or row['min_month'] is None or row['max_month'] is None:
+        return None, None
+    return row['min_month'], _next_month(row['max_month'])
+
+
+WEATHER_CONDITION_DEFS = [
+    ('clear_mild', 'Clear / Mild Dry', '0 mm · > 5 °C'),
+    ('cold_dry', 'Cold Dry', '0 mm · ≤ 5 °C'),
+    ('light_rain', 'Light Rain', '0–2 mm · > 0 °C'),
+    ('heavy_rain', 'Heavy Rain', '≥ 2 mm · > 0 °C'),
+    ('snow_freezing', 'Snow / Freezing', '> 0 mm · ≤ 0 °C'),
+]
+
+
+def classify_weather_condition(temperature_c, precipitation_mm):
+    temp = float(temperature_c)
+    precip = float(precipitation_mm)
+    if precip <= 0:
+        return 'clear_mild' if temp > 5.0 else 'cold_dry'
+    if temp <= 0.0:
+        return 'snow_freezing'
+    if precip < 2.0:
+        return 'light_rain'
+    return 'heavy_rain'
+
+
+def summarize_weather_conditions(hourly):
+    buckets = {
+        key: {
+            'key': key,
+            'label': label,
+            'criteria': criteria,
+            'hours': 0,
+            'trips': 0,
+            'revenue': 0.0,
+            'fares': 0.0,
+            'distance': 0.0,
+            'duration': 0.0,
+            'temp_sum': 0.0,
+            'precip_sum': 0.0,
+        }
+        for key, label, criteria in WEATHER_CONDITION_DEFS
+    }
+    for row in hourly:
+        temp = float(row.get('temperature_c') or 0.0)
+        precip = float(row.get('precipitation_mm') or 0.0)
+        key = classify_weather_condition(temp, precip)
+        b = buckets[key]
+        b['hours'] += 1
+        b['trips'] += int(row.get('trips') or 0)
+        b['revenue'] += float(row.get('revenue') or 0.0)
+        b['fares'] += float(row.get('fares') or 0.0)
+        b['distance'] += float(row.get('distance') or 0.0)
+        b['duration'] += float(row.get('duration') or 0.0)
+        b['temp_sum'] += temp
+        b['precip_sum'] += precip
+
+    result = []
+    for key, _, _ in WEATHER_CONDITION_DEFS:
+        b = buckets[key]
+        if b['hours'] == 0:
+            continue
+        hours = b['hours']
+        trips = b['trips']
+        revenue = b['revenue']
+        fares = b['fares']
+        extras = max(0.0, revenue - fares)
+        duration = b['duration']
+        distance = b['distance']
+        result.append({
+            'key': b['key'],
+            'label': b['label'],
+            'criteria': b['criteria'],
+            'hours': hours,
+            'trips': trips,
+            'revenue': revenue,
+            'fares': fares,
+            'extras': extras,
+            'trips_per_hour': trips / hours,
+            'revenue_per_hour': revenue / hours,
+            'avg_revenue_per_trip': (revenue / trips) if trips > 0 else 0.0,
+            'avg_fare_per_trip': (fares / trips) if trips > 0 else 0.0,
+            'avg_extras_per_trip': (extras / trips) if trips > 0 else 0.0,
+            'extras_share_pct': ((extras / revenue) * 100.0) if revenue > 0 else 0.0,
+            'avg_speed_mph': (distance / (duration / 60.0)) if duration > 0 else 0.0,
+            'avg_duration_min': (duration / trips) if trips > 0 else 0.0,
+            'avg_distance_mi': (distance / trips) if trips > 0 else 0.0,
+            'avg_temp_c': b['temp_sum'] / hours,
+            'avg_precip_mm': b['precip_sum'] / hours,
+        })
+    return result
+
+
 def summarize_weather_groups(hourly):
     groups = {}
     for row in hourly:
@@ -212,7 +319,7 @@ def _parse_filters(start, end, param):
     date_from = date.fromisoformat(param('date_from', start.isoformat()))
     date_to = date.fromisoformat(param('date_to', (end - timedelta(days=1)).isoformat()))
     if not start <= date_from <= date_to < end:
-        raise ValueError('Date range is outside the selected month')
+        raise ValueError('Date range is outside the loaded data range')
     weather = param('weather', 'all')
     if weather not in ('all', 'wet', 'dry'):
         raise ValueError('Invalid weather filter')
@@ -225,6 +332,8 @@ def _parse_filters(start, end, param):
         end=end,
         date_from=date_from,
         date_to=date_to,
+        month_from=date_from.replace(day=1),
+        month_to=date_to.replace(day=1),
         borough=borough,
         zone=zone,
         weather=weather,
@@ -234,13 +343,29 @@ def _parse_filters(start, end, param):
 
 
 def catalog(conn):
+    months = conn.execute("""
+        SELECT data_month, bool_or(status='success') AS has_gold,
+               coalesce(min(source_kind) FILTER (WHERE status='success'), min(source_kind)) AS source_kind,
+               to_char(data_month, 'YYYY-MM') AS month
+        FROM audit.pipeline_runs GROUP BY data_month ORDER BY data_month DESC
+    """).fetchall()
+    gold_months = [m for m in months if m['has_gold']]
+    if gold_months:
+        min_m = min(m['data_month'] for m in gold_months)
+        max_m = max(m['data_month'] for m in gold_months)
+        max_date = (_next_month(max_m) - timedelta(days=1)).isoformat()
+        date_bounds = {
+            'min_date': min_m.isoformat(),
+            'max_date': max_date,
+            'default_from': max_m.isoformat(),
+            'default_to': max_date,
+            'loaded_months': sorted(m['month'] for m in gold_months),
+        }
+    else:
+        date_bounds = None
     return dict(
-        months=conn.execute("""
-            SELECT data_month, bool_or(status='success') AS has_gold,
-                   coalesce(min(source_kind) FILTER (WHERE status='success'), min(source_kind)) AS source_kind,
-                   to_char(data_month, 'YYYY-MM') AS month
-            FROM audit.pipeline_runs GROUP BY data_month ORDER BY data_month DESC
-        """).fetchall(),
+        months=months,
+        date_bounds=date_bounds,
         zones=conn.execute('SELECT location_id, borough, zone_name FROM gold.dim_zone ORDER BY borough, zone_name').fetchall(),
     )
 
@@ -267,9 +392,20 @@ def analytics(conn, start, end, param, distance_only=False):
             FROM gold.fact_trip t
             JOIN gold.dim_zone z ON z.location_id=t.{location}
             JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
-            WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """).format(location=sql.Identifier(location_column)) +
             sql.SQL(zone_filter + weather_filter + ' GROUP BY 1 ORDER BY 1'), args).fetchall()
+
+    needs_duration_fallback = False
+    if role == 'pickup':
+        needs_duration_fallback = bool(conn.execute("""
+            SELECT EXISTS(
+                SELECT 1 FROM gold.agg_hourly_zone
+                WHERE data_month BETWEEN %(month_from)s AND %(month_to)s
+                  AND trip_count > 0 AND total_duration = 0
+            ) AS needs
+        """, args).fetchone()['needs'])
 
     if role == 'pickup':
         demand_source = """
@@ -277,7 +413,8 @@ def analytics(conn, start, end, param, distance_only=False):
                    sum(a.total_revenue) AS revenue, sum(a.total_fare) AS fares,
                    sum(a.total_distance) AS distance, sum(a.total_duration) AS duration
             FROM gold.agg_hourly_zone a JOIN gold.dim_zone z USING (location_id)
-            WHERE a.data_month=%(start)s AND a.pickup_hour::date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE a.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND a.pickup_hour >= %(date_from)s AND a.pickup_hour < %(date_to)s + interval '1 day'
         """
     else:
         demand_source = """
@@ -285,14 +422,16 @@ def analytics(conn, start, end, param, distance_only=False):
                    sum(t.total_amount) AS revenue, sum(t.fare_amount) AS fares,
                    sum(t.trip_distance) AS distance, sum(t.duration_minutes) AS duration
             FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.dropoff_location_id
-            WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """
     duration_source = ("""
         SELECT t.pickup_hour AS hour_local, sum(t.duration_minutes) AS duration
         FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.{location}
         JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
-        WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
-    """.format(location=location_column) if role == 'pickup' else """
+        WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+          AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """.format(location=location_column) if (role == 'pickup' and needs_duration_fallback) else """
         SELECT NULL::timestamp AS hour_local, 0::double precision AS duration
         FROM gold.dim_zone z JOIN gold.dim_weather w ON FALSE WHERE FALSE
     """)
@@ -325,7 +464,8 @@ def analytics(conn, start, end, param, distance_only=False):
                    sum(a.total_revenue) AS revenue, sum(a.total_fare) AS fares,
                    sum(a.total_distance) AS distance, sum(a.total_duration) AS duration
             FROM gold.agg_hourly_zone a JOIN gold.dim_weather w ON w.hour_local=a.pickup_hour
-            WHERE a.data_month=%(start)s AND a.pickup_hour::date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE a.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND a.pickup_hour >= %(date_from)s AND a.pickup_hour < %(date_to)s + interval '1 day'
         """
     else:
         zone_source = """
@@ -333,14 +473,16 @@ def analytics(conn, start, end, param, distance_only=False):
                    sum(t.total_amount) AS revenue, sum(t.fare_amount) AS fares,
                    sum(t.trip_distance) AS distance, sum(t.duration_minutes) AS duration
             FROM gold.fact_trip t JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
-            WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """
     zone_duration_source = ("""
         SELECT t.{location} AS location_id, sum(t.duration_minutes) AS duration
         FROM gold.fact_trip t JOIN gold.dim_zone z ON z.location_id=t.{location}
         JOIN gold.dim_weather w ON w.hour_local=t.pickup_hour
-        WHERE t.data_month=%(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
-    """.format(location=location_column) if role == 'pickup' else """
+        WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+          AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+    """.format(location=location_column) if (role == 'pickup' and needs_duration_fallback) else """
         SELECT NULL::integer AS location_id, 0::double precision AS duration
         FROM gold.dim_zone z JOIN gold.dim_weather w ON FALSE WHERE FALSE
     """)
@@ -368,7 +510,8 @@ def analytics(conn, start, end, param, distance_only=False):
     """), args).fetchall()
 
     weather_groups = summarize_weather_groups(hourly)
-    return dict(hourly=hourly, zones=zones, weather_groups=weather_groups)
+    weather_conditions = summarize_weather_conditions(hourly)
+    return dict(hourly=hourly, zones=zones, weather_groups=weather_groups, weather_conditions=weather_conditions)
 
 
 def transport_corridors(conn, start, end, param):
@@ -386,7 +529,8 @@ def transport_corridors(conn, start, end, param):
         JOIN gold.dim_zone pu ON pu.location_id = t.pickup_location_id
         JOIN gold.dim_zone dof ON dof.location_id = t.dropoff_location_id
         JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
-        WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+        WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+          AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
     """) + filter_sql
 
     top_corridors = conn.execute(sql.SQL("""
@@ -453,7 +597,8 @@ def business_economics(conn, start, end, param):
         FROM gold.fact_trip t
         JOIN gold.dim_zone z ON z.location_id = t.{location}
         JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
-        WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+        WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+          AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
     """).format(location=sql.Identifier(location_column)) + sql.SQL(zone_filter + weather_filter)
 
     raw_payments = conn.execute(sql.SQL("""
@@ -497,7 +642,8 @@ def business_economics(conn, start, end, param):
             FROM gold.fact_trip t
             JOIN gold.dim_zone pu ON pu.location_id = t.pickup_location_id
             JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
-            WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """) + sql.SQL(weather_filter) + sql.SQL("""
             GROUP BY 1
         ),
@@ -506,7 +652,8 @@ def business_economics(conn, start, end, param):
             FROM gold.fact_trip t
             JOIN gold.dim_zone dof ON dof.location_id = t.dropoff_location_id
             JOIN gold.dim_weather w ON w.hour_local = t.pickup_hour
-            WHERE t.data_month = %(start)s AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
+            WHERE t.data_month BETWEEN %(month_from)s AND %(month_to)s
+              AND t.pickup_date BETWEEN %(date_from)s AND %(date_to)s
         """) + sql.SQL(weather_filter) + sql.SQL("""
             GROUP BY 1
         )
@@ -653,13 +800,19 @@ def warehouse_summary(conn, start, end):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_body(self, status, body, kind, extra_headers=None):
+    def send_body(self, status, body, kind, extra_headers=None, cache_control='no-store'):
         self.send_response(status)
         self.send_header('Content-Type', f'{kind}; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', cache_control)
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'")
+        self.send_header(
+            'Content-Security-Policy',
+            "default-src 'self'; "
+            "img-src 'self' data: https://server.arcgisonline.com https://services.arcgisonline.com; "
+            "style-src 'self' 'unsafe-inline'; "
+            "frame-ancestors 'none'; object-src 'none'",
+        )
         if extra_headers:
             for header_name, header_value in extra_headers:
                 self.send_header(header_name, header_value)
@@ -710,7 +863,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path in STATIC_ASSETS:
             filename, kind = STATIC_ASSETS[url.path]
-            self.send_body(200, (BASE_DIR / 'dashboard' / filename).read_bytes(), kind)
+            cache = 'public, max-age=3600' if url.path.startswith('/assets/') else 'no-store'
+            self.send_body(200, (BASE_DIR / 'dashboard' / filename).read_bytes(), kind, cache_control=cache)
             return
         if url.path in SPA_ENTRY_PATHS:
             self.send_body(200, (BASE_DIR / 'dashboard' / 'index.html').read_bytes(), 'text/html')
@@ -743,21 +897,30 @@ class Handler(BaseHTTPRequestHandler):
 
             with psycopg.connect(**connection_kwargs(), row_factory=dict_row) as conn:
                 conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-                conn.execute("SET LOCAL statement_timeout = '25s'")
+                conn.execute("SET LOCAL statement_timeout = '45s'")
                 if url.path == '/api/catalog':
                     data = catalog(conn)
-                else:
-                    start = date.fromisoformat(validate_month_arg(param('month', '')) + '-01')
-                    end = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+                elif url.path in ('/api/analytics', '/api/distance', '/api/transport/corridors', '/api/business/economics'):
+                    month_param = param('month', '')
+                    if month_param:
+                        start = date.fromisoformat(validate_month_arg(month_param) + '-01')
+                        end = _next_month(start)
+                    else:
+                        start, end = _loaded_date_bounds(conn)
+                        if start is None:
+                            raise ValueError('No loaded data months available')
                     if url.path == '/api/analytics':
                         data = analytics(conn, start, end, param)
                     elif url.path == '/api/distance':
                         data = analytics(conn, start, end, param, distance_only=True)
                     elif url.path == '/api/transport/corridors':
                         data = transport_corridors(conn, start, end, param)
-                    elif url.path == '/api/business/economics':
+                    else:
                         data = business_economics(conn, start, end, param)
-                    elif url.path == '/api/pipeline':
+                else:
+                    start = date.fromisoformat(validate_month_arg(param('month', '')) + '-01')
+                    end = _next_month(start)
+                    if url.path == '/api/pipeline':
                         data = pipeline(conn, start, int(param('run', 0)), param('reason', None), int(param('page', 1)))
                     elif url.path == '/api/de/warehouse-summary':
                         data = warehouse_summary(conn, start, end)
@@ -765,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
                         data = dataset(conn, param('table', 'fact_trip'), start, end, int(param('page', 1)))
             self.send_json(200, data)
         except (ValueError, OverflowError, psycopg.errors.NumericValueOutOfRange):
-            self.send_json(400, {'error': 'Check the month, filters and page parameters.'})
+            self.send_json(400, {'error': 'Check the date range, month, filters and page parameters.'})
         except psycopg.Error:
             logging.exception('Dashboard query failed')
             self.send_json(503, {'error': 'Warehouse is unavailable or the query timed out. Try again.'})

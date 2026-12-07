@@ -345,15 +345,32 @@ function navigateTo(routePath, { replace = false } = {}) {
     else link.removeAttribute('aria-current');
   }
 
-  $('analytics-filters').hidden = !FILTERABLE_ROUTES.has(target);
+  const isAnalyst = FILTERABLE_ROUTES.has(target);
+  $('analytics-filters').hidden = !isAnalyst;
+  $('month-control-wrap').hidden = isAnalyst;
+  $('loaded-range-badge').hidden = !isAnalyst || !getDateBounds();
   loadRouteData();
 }
 
 /* ==================== CATALOG & FILTERS ==================== */
 
+function getDateBounds() {
+  if (state.catalog?.date_bounds) return state.catalog.date_bounds;
+  const goldMonths = (state.catalog?.months || []).filter((m) => m.has_gold);
+  if (!goldMonths.length) return null;
+  const sorted = goldMonths.map((m) => m.month).sort();
+  const latest = sorted[sorted.length - 1];
+  return {
+    min_date: sorted[0] + '-01',
+    max_date: lastDay(latest),
+    default_from: latest + '-01',
+    default_to: lastDay(latest),
+    loaded_months: sorted,
+  };
+}
+
 function filters() {
   return {
-    month: $('month').value,
     borough: $('borough').value,
     zone: $('zone').value,
     location_role: $('location-role').value,
@@ -382,26 +399,56 @@ function lastDay(month) {
 }
 
 function setDateBounds() {
-  const month = $('month').value;
-  if (!month) return;
-  const first = month + '-01';
-  const last = lastDay(month);
-  for (const input of [$('date-from'), $('date-to')]) {
-    input.min = first;
-    input.max = last;
+  const bounds = getDateBounds();
+  if (!bounds) {
+    for (const input of [$('date-from'), $('date-to')]) {
+      input.min = '';
+      input.max = '';
+      input.value = '';
+    }
+    return;
   }
-  $('date-from').value = first;
-  $('date-to').value = last;
+  for (const input of [$('date-from'), $('date-to')]) {
+    input.min = bounds.min_date;
+    input.max = bounds.max_date;
+  }
+  $('date-from').value = bounds.default_from || bounds.min_date;
+  $('date-to').value = bounds.default_to || bounds.max_date;
 }
 
 function currentMonth() {
   return state.catalog?.months?.find((item) => item.month === $('month').value);
 }
 
+function calendarMonthsBetween(fromMonth, toMonth) {
+  const result = [];
+  let [y, m] = fromMonth.split('-').map(Number);
+  const [ey, em] = toMonth.split('-').map(Number);
+  while (y < ey || (y === ey && m <= em)) {
+    result.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) { m = 1; y += 1; }
+  }
+  return result;
+}
+
 function renderFilterChips() {
   const chips = $('active-filter-chips');
   chips.replaceChildren();
   const f = filters();
+  const bounds = getDateBounds();
+  if (f.date_from && f.date_to) {
+    chips.append(el('span', `Date: ${f.date_from} → ${f.date_to}`, 'filter-chip'));
+    if (bounds?.loaded_months?.length) {
+      const fromM = f.date_from.slice(0, 7);
+      const toM = f.date_to.slice(0, 7);
+      const spanMonths = calendarMonthsBetween(fromM, toM);
+      const included = bounds.loaded_months.filter((m) => m >= fromM && m <= toM);
+      if (included.length < spanMonths.length) {
+        chips.append(el('span', `Loaded months in range: ${included.join(', ')}`, 'filter-chip'));
+      }
+    }
+  }
   if (f.borough) chips.append(el('span', `Borough: ${f.borough}`, 'filter-chip'));
   if (f.zone) {
     const z = state.catalog.zones.find((item) => String(item.location_id) === String(f.zone));
@@ -420,6 +467,14 @@ async function loadCatalog() {
   $('month').value = (state.catalog.months.find((m) => m.has_gold) || state.catalog.months[0])?.month || '';
   if (!state.catalog.months.length) option($('month'), '', 'No runs');
   $('month').disabled = !state.catalog.months.length;
+
+  const bounds = getDateBounds();
+  if (bounds) {
+    const n = bounds.loaded_months.length;
+    $('loaded-range-badge').textContent = `Loaded data: ${bounds.min_date} → ${bounds.max_date} (${n} ${n === 1 ? 'month' : 'months'})`;
+  } else {
+    $('loaded-range-badge').textContent = '';
+  }
 
   $('borough').replaceChildren();
   option($('borough'), '', 'All boroughs');
@@ -444,20 +499,34 @@ async function loadRouteData() {
   if (!state.user || !state.catalog) return;
   const revision = ++state.revision;
   const route = state.route;
+  const isAnalyst = FILTERABLE_ROUTES.has(route);
   const month = currentMonth();
+  const bounds = getDateBounds();
 
   showError('');
-  $('empty').hidden = Boolean(month);
-  $('empty').textContent = 'Load a month with the pipeline, then refresh this page.';
-  $('synthetic').hidden = month?.source_kind !== 'synthetic';
   $('loading').hidden = true;
   for (const viewId of Object.values(ROUTE_VIEW_IDS)) $(viewId).hidden = true;
 
-  if (!month) return;
-  if (!month.has_gold && route !== '/de/pipeline' && route !== '/de/quality') {
-    $('empty').hidden = false;
-    $('empty').textContent = 'This month has no committed Gold data. Inspect Medallion Pipeline for run status.';
-    return;
+  if (isAnalyst) {
+    $('empty').hidden = Boolean(bounds);
+    $('empty').textContent = 'Load at least one month with the pipeline, then refresh this page.';
+    const fromM = ($('date-from').value || bounds?.min_date || '').slice(0, 7);
+    const toM = ($('date-to').value || bounds?.max_date || '').slice(0, 7);
+    const hasSynthetic = (state.catalog.months || []).some(
+      (m) => m.has_gold && m.source_kind === 'synthetic' && m.month >= fromM && m.month <= toM
+    );
+    $('synthetic').hidden = !hasSynthetic;
+    if (!bounds) return;
+  } else {
+    $('empty').hidden = Boolean(month);
+    $('empty').textContent = 'Load a month with the pipeline, then refresh this page.';
+    $('synthetic').hidden = month?.source_kind !== 'synthetic';
+    if (!month) return;
+    if (!month.has_gold && route !== '/de/pipeline' && route !== '/de/quality') {
+      $('empty').hidden = false;
+      $('empty').textContent = 'This month has no committed Gold data. Inspect Medallion Pipeline for run status.';
+      return;
+    }
   }
 
   renderFilterChips();
@@ -527,6 +596,9 @@ async function loadRouteData() {
       renderDeWarehouse();
     }
     $(ROUTE_VIEW_IDS[route]).hidden = false;
+    if (TaxiCharts.invalidateMaps) {
+      requestAnimationFrame(() => TaxiCharts.invalidateMaps());
+    }
   } catch (err) {
     if (revision === state.revision) showError(err.message);
   } finally {
@@ -625,6 +697,17 @@ function groupBoroughs(zones, nycBoroughsOnly = false) {
   return [...byBorough.values()];
 }
 
+function formatDateTick(dayKey, entries, idx) {
+  const step = Math.max(1, Math.ceil(entries.length / 8));
+  if (!(entries.length <= 12 || idx % step === 0 || idx === entries.length - 1)) return '';
+  if (idx > 0 && idx < entries.length - 1 && (entries.length - 1 - idx) < Math.ceil(step * 0.6)) return '';
+  const firstYM = entries[0]?.[0]?.slice(0, 7) || '';
+  const lastYM = entries[entries.length - 1]?.[0]?.slice(0, 7) || '';
+  if (firstYM === lastYM) return dayKey.slice(8);
+  if (firstYM.slice(0, 4) === lastYM.slice(0, 4)) return dayKey.slice(5);
+  return dayKey.slice(2);
+}
+
 /* ==================== TRANSPORTATION ANALYST RENDERERS ==================== */
 
 function renderTransportOverview() {
@@ -691,6 +774,27 @@ function renderTransportOverview() {
     centerValue: formatCompactCount(weekdayTrips + weekendTrips),
     formatValue: (v) => count.format(Math.round(v)),
   });
+
+  TaxiCharts.renderGroupedBarChart($('tr-daypart-efficiency-chart'), {
+    scaleEachSeries: true,
+    series: [
+      { key: 'speed', label: 'Avg speed (mph)', color: '#1E40AF', format: (v) => `${decimal.format(v)} mph` },
+      { key: 'duration', label: 'Avg duration (min)', color: '#D97706', format: (v) => `${decimal.format(v)} min` },
+    ],
+    groups: dayparts.map((d) => {
+      const spd = d.duration > 0 ? d.distance / (d.duration / 60) : 0;
+      const dur = d.trips > 0 ? d.duration / d.trips : 0;
+      const dist = d.trips > 0 ? d.distance / d.trips : 0;
+      return {
+        key: d.key,
+        label: d.label.split(' (')[0],
+        sublabel: `${decimal.format(dist)} mi avg`,
+        values: { speed: spd, duration: dur },
+        detail: `${d.label} — ${decimal.format(spd)} mph · ${decimal.format(dur)} min · ${decimal.format(dist)} mi avg`,
+      };
+    }),
+    defaultPrompt: 'Each metric uses its own scale. Hover or click a window to compare.',
+  });
 }
 
 function renderTransportTemporal() {
@@ -699,6 +803,7 @@ function renderTransportTemporal() {
   const roleLabel = $('location-role').value === 'pickup' ? 'pickup' : 'drop-off';
   const titles = {
     day: `Daily ${roleLabel} trip demand`,
+    month: `Monthly ${roleLabel} trip demand`,
     hour: `Hourly ${roleLabel} trip profile`,
     dow: `Day-of-week ${roleLabel} demand`,
     weekday: `Weekday vs weekend ${roleLabel} demand`,
@@ -709,6 +814,7 @@ function renderTransportTemporal() {
   const bins = new Map();
   for (const row of state.stats.hourly) {
     const key = interval === 'day' ? row.hour_local.slice(0, 10)
+      : interval === 'month' ? row.hour_local.slice(0, 7)
       : interval === 'hour' ? row.hour_local.slice(11, 13) + ':00'
       : interval === 'dow' ? dowNames[Number(row.iso_weekday) - 1]
       : (Number(row.iso_weekday) >= 6 ? '2 · Weekend' : '1 · Weekdays');
@@ -724,13 +830,16 @@ function renderTransportTemporal() {
       { label: 'Trips', color: '#1E40AF' },
       { label: 'Avg speed (mph) trend', color: '#056B61' },
     ],
+    secondaryColor: '#056B61',
     items: entries.map(([key, b], idx) => {
       const spd = b.duration > 0 ? b.distance / (b.duration / 60) : 0;
       const shortLabel = interval === 'day'
-        ? (entries.length < 16 || idx % 3 === 0 || idx === entries.length - 1 ? key.slice(8) : '')
-        : interval === 'hour'
-          ? (idx % 2 === 0 ? key.slice(0, 2) : '')
-          : key.slice(4);
+        ? formatDateTick(key, entries, idx)
+        : interval === 'month'
+          ? key
+          : interval === 'hour'
+            ? (idx % 2 === 0 ? key.slice(0, 2) : '')
+            : key.slice(4);
       const displayKey = interval === 'dow' || interval === 'weekday' ? key.slice(4) : key;
       return {
         key,
@@ -812,6 +921,28 @@ function renderTransportSpatial() {
     });
   }
 
+  const totalBoroughTrips = byBorough.reduce((s, b) => s + b.trips, 0);
+  TaxiCharts.renderNycBoroughMap($('tr-borough-map'), {
+    activeBorough: $('borough').value,
+    activeZone: $('zone').value,
+    includeEwr: false,
+    onSelectBorough: (boroughName) => {
+      $('borough').value = $('borough').value === boroughName && !$('zone').value ? '' : boroughName;
+      setZones('');
+      loadRouteData();
+    },
+    onSelectZone: (locId, boroughName) => {
+      $('borough').value = boroughName;
+      setZones(String($('zone').value) === String(locId) ? '' : String(locId));
+      loadRouteData();
+    },
+    onReset: () => {
+      $('borough').value = '';
+      setZones('');
+      loadRouteData();
+    },
+  });
+
   TaxiCharts.renderDonutChart($('tr-borough-donut'), {
     items: byBorough.map((b, i) => ({
       key: b.borough,
@@ -820,7 +951,7 @@ function renderTransportSpatial() {
       color: TaxiCharts.PALETTE[i % TaxiCharts.PALETTE.length],
     })),
     centerLabel: 'All trips',
-    centerValue: formatCompactCount(byBorough.reduce((s, b) => s + b.trips, 0)),
+    centerValue: formatCompactCount(totalBoroughTrips),
     formatValue: (v) => count.format(Math.round(v)),
     onClick: (item) => {
       $('borough').value = item.key;
@@ -859,6 +990,31 @@ function renderTransportSpatial() {
       detail: `${b.borough} — Avg speed: ${decimal.format(b.duration > 0 ? b.distance / (b.duration / 60) : 0)} mph · Avg duration: ${decimal.format(b.trips > 0 ? b.duration / b.trips : 0)} min`,
     })),
     defaultPrompt: 'Each metric is scaled independently. Select a borough to inspect the actual values.',
+  });
+
+  TaxiCharts.renderHorizontalBarChart($('tr-borough-distance-chart'), {
+    ranked: true,
+    items: [...byBorough]
+      .sort((a, b) => (b.trips ? b.distance / b.trips : 0) - (a.trips ? a.distance / a.trips : 0))
+      .map((b) => {
+        const avgDist = b.trips > 0 ? b.distance / b.trips : 0;
+        const spd = b.duration > 0 ? b.distance / (b.duration / 60) : 0;
+        return {
+          key: b.borough,
+          label: b.borough,
+          sublabel: `${count.format(b.trips)} trips · ${totalBoroughTrips ? decimal.format((b.trips / totalBoroughTrips) * 100) : 0}% share`,
+          value: avgDist,
+          subValue: `${decimal.format(spd)} mph avg`,
+          color: '#056B61',
+          active: $('borough').value === b.borough,
+        };
+      }),
+    formatValue: (v) => `${decimal.format(v)} mi`,
+    onClick: (item) => {
+      $('borough').value = $('borough').value === item.key ? '' : item.key;
+      setZones('');
+      loadRouteData();
+    },
   });
 
   const flows = state.corridors?.borough_flows || [];
@@ -925,6 +1081,30 @@ function renderTransportWeather() {
     ['Cumulative precip', `${decimal.format(precipSum)} mm`],
   ]);
 
+  const conditions = state.stats.weather_conditions || [];
+  const baseCond = conditions.find((c) => c.key === 'clear_mild')
+    || (dryRate > 0 ? { key: 'dry', trips_per_hour: dryRate } : null);
+  const baseRate = baseCond ? Number(baseCond.trips_per_hour || 0) : 0;
+
+  TaxiCharts.renderWeatherConditionCards($('tr-weather-condition-cards'), {
+    items: conditions.map((c) => {
+      const rate = Number(c.trips_per_hour || 0);
+      const diffPct = baseRate > 0 && c.key !== baseCond?.key ? ((rate - baseRate) / baseRate) * 100 : null;
+      return {
+        key: c.key,
+        label: c.label,
+        criteria: c.criteria,
+        primaryValue: `${decimal.format(rate)} trips/hr`,
+        secondaryValue: `${decimal.format(c.avg_speed_mph || 0)} mph · ${decimal.format(c.avg_duration_min || 0)} min`,
+        hoursLabel: `${count.format(c.hours)} hrs · ${formatCompactCount(c.trips)} trips`,
+        deltaText: c.key === baseCond?.key
+          ? 'Baseline'
+          : (diffPct === null ? '' : `${diffPct >= 0 ? '+' : ''}${decimal.format(diffPct)}% vs base`),
+        deltaTone: c.key === baseCond?.key || diffPct === null ? 'neutral' : (diffPct >= 0 ? 'pos' : 'neg'),
+      };
+    }),
+  });
+
   const drySpeed = stats.dry.duration > 0 ? stats.dry.distance / (stats.dry.duration / 60) : 0;
   const wetSpeed = stats.wet.duration > 0 ? stats.wet.distance / (stats.wet.duration / 60) : 0;
   const dryDur = stats.dry.trips > 0 ? stats.dry.duration / stats.dry.trips : 0;
@@ -984,19 +1164,42 @@ function renderTransportWeather() {
   const dailyEntries = [...dailyMap.entries()].sort(([a], [b]) => a.localeCompare(b));
   TaxiCharts.renderColumnChart($('tr-daily-precip-chart'), {
     legend: [
-      { label: 'Daily trips', color: '#2563EB' },
-      { label: 'Daily precipitation (mm)', color: '#056B61' },
+      { label: 'Daily trips (bars)', color: '#93C5FD' },
+      { label: 'Daily precipitation mm (line)', color: '#056B61' },
     ],
+    secondaryColor: '#056B61',
+    secondaryFormat: (v) => `${decimal.format(v)} mm`,
     items: dailyEntries.map(([dayKey, d], idx) => ({
       key: dayKey,
       label: dayKey,
-      shortLabel: dailyEntries.length < 16 || idx % 3 === 0 || idx === dailyEntries.length - 1 ? dayKey.slice(8) : '',
+      shortLabel: formatDateTick(dayKey, dailyEntries, idx),
       value: d.trips,
       secondaryValue: d.precip,
-      color: d.precip > 0 ? '#056B61' : '#2563EB',
+      color: '#93C5FD',
       detail: `${dayKey}: ${count.format(d.trips)} trips · ${decimal.format(d.precip)} mm precipitation`,
     })),
     formatValue: (v) => formatCompactCount(Math.round(v)),
+  });
+
+  TaxiCharts.renderGroupedBarChart($('tr-weather-conditions-chart'), {
+    scaleEachSeries: true,
+    series: [
+      { key: 'rate', label: 'Trips / hour', color: '#2563EB', format: (v) => `${decimal.format(v)} /hr` },
+      { key: 'speed', label: 'Avg speed (mph)', color: '#056B61', format: (v) => `${decimal.format(v)} mph` },
+      { key: 'duration', label: 'Avg duration (min)', color: '#D97706', format: (v) => `${decimal.format(v)} min` },
+    ],
+    groups: conditions.map((c) => ({
+      key: c.key,
+      label: c.label,
+      sublabel: c.criteria,
+      values: {
+        rate: Number(c.trips_per_hour || 0),
+        speed: Number(c.avg_speed_mph || 0),
+        duration: Number(c.avg_duration_min || 0),
+      },
+      detail: `${c.label} — ${decimal.format(c.trips_per_hour)} trips/hr · ${decimal.format(c.avg_speed_mph)} mph · ${decimal.format(c.avg_duration_min)} min · ${count.format(c.hours)} hrs`,
+    })),
+    defaultPrompt: 'Each metric uses its own scale. Hover or click a weather condition to compare.',
   });
 }
 
@@ -1020,6 +1223,77 @@ function renderBusinessOverview() {
   renderBusinessTemporal();
   renderBusinessComposition();
   renderBusinessHeatmap();
+  renderBusinessWeatherComparison();
+}
+
+function renderBusinessWeatherComparison() {
+  const conditions = state.stats?.weather_conditions || [];
+  const dryHours = conditions
+    .filter((c) => c.key === 'clear_mild' || c.key === 'cold_dry')
+    .reduce((s, c) => s + Number(c.hours || 0), 0);
+  const dryRev = conditions
+    .filter((c) => c.key === 'clear_mild' || c.key === 'cold_dry')
+    .reduce((s, c) => s + Number(c.revenue || 0), 0);
+  const dryRevPerHr = dryHours > 0 ? dryRev / dryHours : 0;
+
+  TaxiCharts.renderWeatherConditionCards($('biz-weather-cards'), {
+    items: conditions.map((c) => {
+      const revHr = Number(c.revenue_per_hour || 0);
+      const isDry = c.key === 'clear_mild' || c.key === 'cold_dry';
+      const diffPct = dryRevPerHr > 0 ? ((revHr - dryRevPerHr) / dryRevPerHr) * 100 : null;
+      return {
+        key: c.key,
+        label: c.label,
+        criteria: c.criteria,
+        primaryValue: `${formatCompactMoney(revHr)}/hr`,
+        secondaryValue: `${money.format(c.avg_revenue_per_trip || 0)}/trip · ${decimal.format(c.trips_per_hour || 0)} trips/hr`,
+        hoursLabel: `${count.format(c.hours)} hrs · ${formatCompactMoney(c.revenue)}`,
+        deltaText: diffPct === null
+          ? ''
+          : (isDry && Math.abs(diffPct) < 0.5 ? 'Dry baseline' : `${diffPct >= 0 ? '+' : ''}${decimal.format(diffPct)}% vs dry`),
+        deltaTone: diffPct === null || (isDry && Math.abs(diffPct) < 0.5) ? 'neutral' : (diffPct >= 0 ? 'pos' : 'neg'),
+      };
+    }),
+  });
+
+  TaxiCharts.renderGroupedBarChart($('biz-weather-chart'), {
+    scaleEachSeries: true,
+    series: [
+      { key: 'revPerHr', label: 'Revenue / hour', color: '#D97706', format: (v) => `${formatCompactMoney(v)}/hr` },
+      { key: 'avgTrip', label: 'Avg charge / trip', color: '#1E40AF', format: (v) => money.format(v) },
+    ],
+    groups: conditions.map((c) => ({
+      key: c.key,
+      label: c.label,
+      sublabel: c.criteria,
+      values: {
+        revPerHr: Number(c.revenue_per_hour || 0),
+        avgTrip: Number(c.avg_revenue_per_trip || 0),
+      },
+      detail: `${c.label} — Rev/hr: ${formatCompactMoney(c.revenue_per_hour || 0)} · Avg charge: ${money.format(c.avg_revenue_per_trip || 0)} · ${count.format(c.hours)} hrs`,
+    })),
+    defaultPrompt: 'Each metric uses its own scale. Hover or click a weather type to compare.',
+  });
+
+  TaxiCharts.renderStackedColumnChart($('biz-weather-mix-chart'), {
+    series: [
+      { key: 'fare', label: 'Avg base fare / trip', color: '#1E40AF' },
+      { key: 'extras', label: 'Avg tips & extras / trip', color: '#D97706' },
+    ],
+    items: conditions.map((c) => {
+      const avgFare = Number(c.avg_fare_per_trip || 0);
+      const avgExtras = Number(c.avg_extras_per_trip || 0);
+      const avgTotal = avgFare + avgExtras;
+      return {
+        key: c.key,
+        label: c.label,
+        shortLabel: c.label,
+        values: { fare: avgFare, extras: avgExtras },
+        detail: `${c.label}: ${money.format(avgTotal)}/trip (Base fare: ${money.format(avgFare)} · Tips & extras: ${money.format(avgExtras)} · ${decimal.format(c.extras_share_pct || 0)}% extras)`,
+      };
+    }),
+    formatValue: (v) => money.format(v),
+  });
 }
 
 function renderBusinessTemporal() {
@@ -1028,6 +1302,7 @@ function renderBusinessTemporal() {
   const roleLabel = $('location-role').value === 'pickup' ? 'pickup' : 'drop-off';
   const titles = {
     day: `Daily ${roleLabel} revenue`,
+    month: `Monthly ${roleLabel} revenue`,
     hour: `Hourly ${roleLabel} revenue`,
     dow: `Day-of-week ${roleLabel} revenue`,
     weekday: `Weekday vs weekend ${roleLabel} revenue`,
@@ -1038,31 +1313,45 @@ function renderBusinessTemporal() {
   const bins = new Map();
   for (const row of state.stats.hourly) {
     const key = interval === 'day' ? row.hour_local.slice(0, 10)
+      : interval === 'month' ? row.hour_local.slice(0, 7)
       : interval === 'hour' ? row.hour_local.slice(11, 13) + ':00'
       : interval === 'dow' ? dowNames[Number(row.iso_weekday) - 1]
       : (Number(row.iso_weekday) >= 6 ? '2 · Weekend' : '1 · Weekdays');
-    const b = bins.get(key) || { revenue: 0, trips: 0 };
-    b.revenue += Number(row.revenue || 0);
+    const b = bins.get(key) || { dry: 0, wet: 0, revenue: 0, trips: 0 };
+    const rev = Number(row.revenue || 0);
+    if (row.wet) b.wet += rev;
+    else b.dry += rev;
+    b.revenue += rev;
     b.trips += Number(row.trips || 0);
     bins.set(key, b);
   }
   const entries = [...bins.entries()].sort(([a], [b]) => a.localeCompare(b));
-  TaxiCharts.renderColumnChart($('biz-temporal-chart'), {
+
+  TaxiCharts.renderStackedColumnChart($('biz-temporal-chart'), {
+    series: [
+      { key: 'dry', label: 'Dry revenue', color: '#F59E0B' },
+      { key: 'wet', label: 'Rain / snow revenue', color: '#056B61' },
+    ],
+    secondaryLabel: 'Avg revenue / trip',
+    secondaryColor: '#1E40AF',
+    secondaryFormat: (v) => money.format(v),
     items: entries.map(([key, b], idx) => {
       const avg = b.trips > 0 ? b.revenue / b.trips : 0;
       const shortLabel = interval === 'day'
-        ? (entries.length < 16 || idx % 3 === 0 || idx === entries.length - 1 ? key.slice(8) : '')
-        : interval === 'hour'
-          ? (idx % 2 === 0 ? key.slice(0, 2) : '')
-          : key.slice(4);
+        ? formatDateTick(key, entries, idx)
+        : interval === 'month'
+          ? key
+          : interval === 'hour'
+            ? (idx % 2 === 0 ? key.slice(0, 2) : '')
+            : key.slice(4);
       const displayKey = interval === 'dow' || interval === 'weekday' ? key.slice(4) : key;
       return {
         key,
         label: displayKey,
         shortLabel,
-        value: b.revenue,
-        color: '#D97706',
-        detail: `${displayKey}: ${money.format(b.revenue)} (${count.format(b.trips)} trips · ${money.format(avg)}/trip)`,
+        values: { dry: b.dry, wet: b.wet },
+        secondaryValue: avg,
+        detail: `${displayKey}: ${money.format(b.revenue)} (Dry: ${money.format(b.dry)} · Rain/snow: ${money.format(b.wet)}) · Avg: ${money.format(avg)}/trip (${count.format(b.trips)} trips)`,
       };
     }),
     formatValue: (v) => formatCompactMoney(v),
@@ -1089,7 +1378,7 @@ function renderBusinessComposition() {
     items: entries.map(([dayKey, d], idx) => ({
       key: dayKey,
       label: dayKey,
-      shortLabel: entries.length < 16 || idx % 3 === 0 || idx === entries.length - 1 ? dayKey.slice(8) : '',
+      shortLabel: formatDateTick(dayKey, entries, idx),
       values: d,
     })),
     formatValue: (v) => formatCompactMoney(v),
@@ -1165,6 +1454,28 @@ function renderBusinessZones() {
   }
 
   const boroughRev = [...byBorough].sort((a, b) => b.revenue - a.revenue);
+  const totalBoroughRev = boroughRev.reduce((s, b) => s + b.revenue, 0);
+  TaxiCharts.renderNycBoroughMap($('biz-borough-map'), {
+    activeBorough: $('borough').value,
+    activeZone: $('zone').value,
+    includeEwr: true,
+    onSelectBorough: (boroughName) => {
+      $('borough').value = $('borough').value === boroughName && !$('zone').value ? '' : boroughName;
+      setZones('');
+      loadRouteData();
+    },
+    onSelectZone: (locId, boroughName) => {
+      $('borough').value = boroughName;
+      setZones(String($('zone').value) === String(locId) ? '' : String(locId));
+      loadRouteData();
+    },
+    onReset: () => {
+      $('borough').value = '';
+      setZones('');
+      loadRouteData();
+    },
+  });
+
   TaxiCharts.renderDonutChart($('biz-borough-donut'), {
     items: boroughRev.map((b, i) => ({
       key: b.borough,
@@ -1173,7 +1484,7 @@ function renderBusinessZones() {
       color: TaxiCharts.PALETTE[i % TaxiCharts.PALETTE.length],
     })),
     centerLabel: 'Total revenue',
-    centerValue: formatCompactMoney(boroughRev.reduce((s, b) => s + b.revenue, 0)),
+    centerValue: formatCompactMoney(totalBoroughRev),
     formatValue: (v) => formatCompactMoney(v),
     onClick: (item) => {
       $('borough').value = item.key;
@@ -1213,6 +1524,28 @@ function renderBusinessZones() {
         total: Number(z.trips) > 0 ? Number(z.revenue) / Number(z.trips) : 0,
       },
     })),
+  });
+
+  const topMixZones = [...zones].sort((a, b) => Number(b.revenue) - Number(a.revenue)).slice(0, 12);
+  TaxiCharts.renderStackedColumnChart($('biz-zones-mix-chart'), {
+    series: [
+      { key: 'fares', label: 'Base fare', color: '#1E40AF' },
+      { key: 'extras', label: 'Tips & surcharges', color: '#D97706' },
+    ],
+    items: topMixZones.map((z) => {
+      const rev = Number(z.revenue || 0);
+      const fares = Number(z.fares || 0);
+      const extras = Math.max(0, rev - fares);
+      const shortName = z.zone_name.length > 13 ? z.zone_name.slice(0, 12) + '…' : z.zone_name;
+      return {
+        key: String(z.location_id),
+        label: z.zone_name,
+        shortLabel: shortName,
+        values: { fares, extras },
+        detail: `${z.zone_name} (${z.borough}): ${money.format(rev)} total (Base fare: ${money.format(fares)} · Tips & surcharges: ${money.format(extras)} · ${count.format(z.trips)} trips)`,
+      };
+    }),
+    formatValue: (v) => formatCompactMoney(v),
   });
 }
 
@@ -1306,6 +1639,37 @@ function renderBusinessPricing() {
       color: TaxiCharts.PALETTE[idx % TaxiCharts.PALETTE.length],
     })),
     formatValue: (v) => `${count.format(v)} trips`,
+  });
+
+  TaxiCharts.renderDonutChart($('biz-distance-rev-donut'), {
+    items: bands.map((b, idx) => ({
+      key: String(b.band),
+      label: bandLabels[b.band - 1] || `Band ${b.band}`,
+      value: Number(b.trips || 0) * Number(b.average_total || 0),
+      color: TaxiCharts.PALETTE[idx % TaxiCharts.PALETTE.length],
+    })),
+    centerLabel: 'Total charges',
+    centerValue: formatCompactMoney(totalBandRev),
+    formatValue: (v) => formatCompactMoney(v),
+  });
+
+  TaxiCharts.renderGroupedBarChart($('biz-distance-perf-chart'), {
+    scaleEachSeries: true,
+    series: [
+      { key: 'dist', label: 'Avg distance (mi)', color: '#1E40AF', format: (v) => `${decimal.format(v)} mi` },
+      { key: 'dur', label: 'Avg duration (min)', color: '#D97706', format: (v) => `${decimal.format(v)} min` },
+    ],
+    groups: bands.map((b) => ({
+      key: String(b.band),
+      label: bandLabels[b.band - 1] || `Band ${b.band}`,
+      sublabel: `${money.format(b.fare_per_mile || 0)}/mi`,
+      values: {
+        dist: Number(b.average_distance || 0),
+        dur: Number(b.average_duration || 0),
+      },
+      detail: `${bandLabels[b.band - 1] || `Band ${b.band}`}: ${decimal.format(b.average_distance || 0)} mi avg · ${decimal.format(b.average_duration || 0)} min avg · ${money.format(b.fare_per_mile || 0)}/mi`,
+    })),
+    defaultPrompt: 'Each metric uses its own scale. Hover or click a distance tier to compare.',
   });
 }
 
@@ -1745,7 +2109,6 @@ async function boot() {
   });
 
   $('month').addEventListener('change', () => {
-    setDateBounds();
     state.run = state.reason = '';
     state.quarantinePage = 1;
     state.goldPage = 1;
@@ -1755,13 +2118,30 @@ async function boot() {
     setZones('');
     loadRouteData();
   });
-  for (const id of ['zone', 'weather', 'hour', 'location-role', 'date-from', 'date-to']) {
+  for (const id of ['zone', 'weather', 'hour', 'location-role']) {
     $(id).addEventListener('change', loadRouteData);
   }
+  $('date-from').addEventListener('change', () => {
+    const bounds = getDateBounds();
+    if (bounds) {
+      if (!$('date-from').value || $('date-from').value < bounds.min_date) $('date-from').value = bounds.min_date;
+      if ($('date-from').value > bounds.max_date) $('date-from').value = bounds.max_date;
+      if ($('date-to').value && $('date-from').value > $('date-to').value) $('date-to').value = $('date-from').value;
+    }
+    loadRouteData();
+  });
+  $('date-to').addEventListener('change', () => {
+    const bounds = getDateBounds();
+    if (bounds) {
+      if (!$('date-to').value || $('date-to').value > bounds.max_date) $('date-to').value = bounds.max_date;
+      if ($('date-to').value < bounds.min_date) $('date-to').value = bounds.min_date;
+      if ($('date-from').value && $('date-to').value < $('date-from').value) $('date-from').value = $('date-to').value;
+    }
+    loadRouteData();
+  });
   $('reset-filters').addEventListener('click', () => {
     $('borough').value = $('hour').value = '';
-    $('date-from').value = $('month').value + '-01';
-    $('date-to').value = lastDay($('month').value);
+    setDateBounds();
     $('location-role').value = 'pickup';
     $('weather').value = 'all';
     setZones('');

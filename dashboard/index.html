@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0f172a">
   <title>NYC Taxi Analytics Platform</title>
-  <link rel="stylesheet" href="/styles.css">
-  <script defer src="/charts.js"></script>
-  <script defer src="/app.js"></script>
+  <link rel="stylesheet" href="/assets/leaflet.css">
+  <link rel="stylesheet" href="/styles.css?v=9">
+  <script defer src="/assets/leaflet.js"></script>
+  <script defer src="/charts.js?v=9"></script>
+  <script defer src="/app.js?v=9"></script>
 </head>
 <body data-auth="checking">
   <!-- Login View -->
@@ -81,7 +83,8 @@
           <h1 id="heading">Workspace</h1>
         </div>
         <div class="top-controls">
-          <label class="month-control">
+          <div id="loaded-range-badge" class="loaded-range-badge" hidden></div>
+          <label id="month-control-wrap" class="month-control">
             Data month
             <select id="month" disabled><option>Loading…</option></select>
           </label>
@@ -96,11 +99,13 @@
       <!-- Shared Analytics Filter Bar (Transportation & Business roles) -->
       <section id="analytics-filters" class="filters-panel" hidden>
         <div class="filters">
+          <div class="date-range-group">
+            <label>From date<input id="date-from" type="date"></label>
+            <label>To date<input id="date-to" type="date"></label>
+          </div>
           <label>Borough<select id="borough"><option value="">All boroughs</option></select></label>
-          <label>Location role<select id="location-role"><option value="pickup">Pickup</option><option value="dropoff">Drop-off</option></select></label>
           <label>Zone<select id="zone"><option value="">All zones</option></select></label>
-          <label>From date<input id="date-from" type="date"></label>
-          <label>To date<input id="date-to" type="date"></label>
+          <label>Location role<select id="location-role"><option value="pickup">Pickup</option><option value="dropoff">Drop-off</option></select></label>
           <label>Weather<select id="weather"><option value="all">All weather</option><option value="dry">Dry</option><option value="wet">Rain / snow</option></select></label>
           <label>Pickup hour<select id="hour"><option value="">All hours</option></select></label>
           <button id="reset-filters" class="quiet" type="button">Reset filters</button>
@@ -121,7 +126,8 @@
             <div class="chart-controls">
               <label>Group by
                 <select id="tr-interval">
-                  <option value="day">Day of month</option>
+                  <option value="day">Daily (by date)</option>
+                  <option value="month">Month</option>
                   <option value="hour">Hour of day</option>
                   <option value="dow">Day of week</option>
                   <option value="weekday">Weekday vs weekend</option>
@@ -133,23 +139,31 @@
         </article>
 
         <div class="grid split-equal">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>24 × 7 Mobility Demand Heatmap</h2>
-                <p class="muted">Day of week vs local pickup hour intensity.</p>
+          <div class="panel-stack">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>24 × 7 Mobility Demand Heatmap</h2>
+                  <p class="muted">Day of week vs local pickup hour intensity.</p>
+                </div>
+                <div class="chart-controls">
+                  <label>Signal
+                    <select id="tr-heatmap-metric">
+                      <option value="trips">Trip volume</option>
+                      <option value="speed">Avg speed (mph)</option>
+                    </select>
+                  </label>
+                </div>
               </div>
-              <div class="chart-controls">
-                <label>Signal
-                  <select id="tr-heatmap-metric">
-                    <option value="trips">Trip volume</option>
-                    <option value="speed">Avg speed (mph)</option>
-                  </select>
-                </label>
-              </div>
-            </div>
-            <div id="tr-heatmap-chart"></div>
-          </article>
+              <div id="tr-heatmap-chart"></div>
+            </article>
+
+            <article class="panel">
+              <h2>Daypart Speed &amp; Duration Efficiency</h2>
+              <p class="muted">Average fleet speed (mph) vs trip duration (minutes) across commuter windows.</p>
+              <div id="tr-daypart-efficiency-chart"></div>
+            </article>
+          </div>
 
           <article class="panel">
             <div class="panel-head">
@@ -192,11 +206,19 @@
             <div id="tr-spatial-bar-chart"></div>
           </article>
 
-          <article class="panel">
-            <h2>Borough Demand Share</h2>
-            <p class="muted">Proportion of trips across NYC boroughs under active filters.</p>
-            <div id="tr-borough-donut"></div>
-          </article>
+          <div class="panel-stack">
+            <article class="panel">
+              <h2>NYC Borough Map</h2>
+              <p class="muted">Satellite view with region boundary detection. Click any borough or zone to filter.</p>
+              <div id="tr-borough-map"></div>
+            </article>
+
+            <article class="panel">
+              <h2>Borough Demand Share</h2>
+              <p class="muted">Proportion of trips across NYC boroughs under active filters.</p>
+              <div id="tr-borough-donut"></div>
+            </article>
+          </div>
         </div>
 
         <div class="grid split">
@@ -206,11 +228,19 @@
             <div id="tr-corridors-chart"></div>
           </article>
 
-          <article class="panel">
-            <h2>Borough Mobility Efficiency</h2>
-            <p class="muted">Average speed (mph) vs average duration (minutes) by NYC borough. Each metric uses its own scale.</p>
-            <div id="tr-borough-speed-chart"></div>
-          </article>
+          <div class="panel-stack">
+            <article class="panel">
+              <h2>Borough Mobility Efficiency</h2>
+              <p class="muted">Average speed (mph) vs average duration (minutes) by NYC borough. Each metric uses its own scale.</p>
+              <div id="tr-borough-speed-chart"></div>
+            </article>
+
+            <article class="panel">
+              <h2>Average Trip Distance by Borough</h2>
+              <p class="muted">Mean trip distance (miles) per borough with fleet speed and volume.</p>
+              <div id="tr-borough-distance-chart"></div>
+            </article>
+          </div>
         </div>
 
         <div class="grid split-equal">
@@ -230,6 +260,16 @@
 
       <section id="view-transport-weather" class="route-view" hidden>
         <div class="kpis" id="tr-weather-kpis"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Weather Condition Breakdown</h2>
+              <p class="muted">Hourly trip rate, travel speed, and shift vs Clear / Mild Dry across observed weather conditions.</p>
+            </div>
+          </div>
+          <div id="tr-weather-condition-cards"></div>
+        </article>
 
         <div class="grid split">
           <article class="panel">
@@ -254,10 +294,16 @@
 
           <article class="panel">
             <h2>Daily Demand vs Precipitation</h2>
-            <p class="muted">Daily trip bars overlaid with Manhattan daily precipitation trend.</p>
+            <p class="muted">Daily trip bars (blue) with Manhattan daily precipitation line (teal, mm on right axis).</p>
             <div id="tr-daily-precip-chart"></div>
           </article>
         </div>
+
+        <article class="panel">
+          <h2>Mobility Performance by Weather Condition</h2>
+          <p class="muted">Hourly trip rate, travel speed (mph), and trip duration (minutes) across weather categories.</p>
+          <div id="tr-weather-conditions-chart"></div>
+        </article>
       </section>
 
       <!-- ==================== BUSINESS ANALYST VIEWS ==================== -->
@@ -268,12 +314,13 @@
           <div class="panel-head">
             <div>
               <h2 id="biz-temporal-title">Daily total revenue</h2>
-              <p class="muted">Total charges (`total_amount`) across the selected period.</p>
+              <p class="muted">Stacked Dry vs Rain / snow revenue with daily average revenue per trip trend line.</p>
             </div>
             <div class="chart-controls">
               <label>Group by
                 <select id="biz-interval">
-                  <option value="day">Day of month</option>
+                  <option value="day">Daily (by date)</option>
+                  <option value="month">Month</option>
                   <option value="hour">Hour of day</option>
                   <option value="dow">Day of week</option>
                   <option value="weekday">Weekday vs weekend</option>
@@ -309,6 +356,30 @@
             <div id="biz-heatmap-chart"></div>
           </article>
         </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Revenue Comparison Across Weather Types</h2>
+              <p class="muted">Hourly revenue yield, average ticket, and variance vs dry baseline across weather conditions.</p>
+            </div>
+          </div>
+          <div id="biz-weather-cards"></div>
+        </article>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Revenue / Hour vs Avg Charge by Weather</h2>
+            <p class="muted">Each metric uses its own vertical scale to compare hourly revenue rate and per-trip ticket.</p>
+            <div id="biz-weather-chart"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Fare vs Tips &amp; Extras per Trip by Weather</h2>
+            <p class="muted">Stacked per-trip breakdown of average base fare vs tips, taxes &amp; surcharges.</p>
+            <div id="biz-weather-mix-chart"></div>
+          </article>
+        </div>
       </section>
 
       <section id="view-business-zones" class="route-view" hidden>
@@ -319,29 +390,37 @@
                 <h2 id="biz-zone-title">Top pickup zones by revenue</h2>
                 <p class="muted">Click any bar to filter the workspace by that zone or borough.</p>
               </div>
-              <div class="chart-controls">
-                <label>Level
-                  <select id="biz-spatial-level">
-                    <option value="zone">Zone (Top 12)</option>
-                    <option value="borough">Borough</option>
-                  </select>
-                </label>
-                <label>Rank by
-                  <select id="biz-rank-metric">
-                    <option value="revenue">Total revenue</option>
-                    <option value="average_fare">Avg base fare</option>
-                  </select>
-                </label>
-              </div>
+            </div>
+            <div class="panel-toolbar">
+              <label>Level
+                <select id="biz-spatial-level">
+                  <option value="zone">Zone (Top 12)</option>
+                  <option value="borough">Borough</option>
+                </select>
+              </label>
+              <label>Rank by
+                <select id="biz-rank-metric">
+                  <option value="revenue">Total revenue</option>
+                  <option value="average_fare">Avg base fare</option>
+                </select>
+              </label>
             </div>
             <div id="biz-zone-bar-chart"></div>
           </article>
 
-          <article class="panel">
-            <h2>Borough Revenue Share</h2>
-            <p class="muted">Contribution of each borough to total charges.</p>
-            <div id="biz-borough-donut"></div>
-          </article>
+          <div class="panel-stack">
+            <article class="panel">
+              <h2>NYC Borough Map</h2>
+              <p class="muted">Satellite view with region boundary detection. Click any borough or zone to filter.</p>
+              <div id="biz-borough-map"></div>
+            </article>
+
+            <article class="panel">
+              <h2>Borough Revenue Share</h2>
+              <p class="muted">Contribution of each borough to total charges.</p>
+              <div id="biz-borough-donut"></div>
+            </article>
+          </div>
         </div>
 
         <div class="grid split-equal">
@@ -357,6 +436,12 @@
             <div id="biz-yield-chart"></div>
           </article>
         </div>
+
+        <article class="panel">
+          <h2>Top 12 Zones Revenue Composition</h2>
+          <p class="muted">Stacked base fare vs tips, taxes &amp; surcharges across the top-earning pickup/drop-off zones.</p>
+          <div id="biz-zones-mix-chart"></div>
+        </article>
       </section>
 
       <section id="view-business-pricing" class="route-view" hidden>
@@ -398,6 +483,20 @@
             <h2>Tip Percentage Brackets</h2>
             <p class="muted">Distribution of trips by tip-to-base-fare ratio.</p>
             <div id="biz-tip-brackets-chart"></div>
+          </article>
+        </div>
+
+        <div class="grid split-equal">
+          <article class="panel">
+            <h2>Revenue Share by Distance Band</h2>
+            <p class="muted">Total charges contributed by each trip distance tier.</p>
+            <div id="biz-distance-rev-donut"></div>
+          </article>
+
+          <article class="panel">
+            <h2>Avg Distance &amp; Duration by Tier</h2>
+            <p class="muted">Mean distance (miles) vs travel duration (minutes) across distance bands.</p>
+            <div id="biz-distance-perf-chart"></div>
           </article>
         </div>
       </section>
