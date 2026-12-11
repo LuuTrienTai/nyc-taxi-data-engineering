@@ -11,3 +11,5 @@ dbt/logs/
 
 # macOS metadata
 .DS_Store
+
+data/
